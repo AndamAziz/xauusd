@@ -72,5 +72,5 @@ printf '%s\r\n' \
 
 log "Starting MetaTrader 5 (account $MT5_LOGIN @ $MT5_SERVER, $MT5_SYMBOL)"
 cd "$MT5DIR"
-wine terminal64.exe /portable /config:"$WIN_MT5\\config\\xauusd-start.ini"
+wine terminal64.exe /portable '/config:config\xauusd-start.ini'
 log "MetaTrader 5 exited"
