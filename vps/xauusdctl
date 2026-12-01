@@ -16,7 +16,7 @@ case "${1:-help}" in
   account)
     read -rp "Vantage DEMO login number: " L
     read -rsp "Password: " P; echo
-    read -rp "Server [VantageInternational-Demo]: " S; S=${S:-VantageInternational-Demo}
+    read -rp "Server [VantageMarkets-Demo]: " S; S=${S:-VantageMarkets-Demo}
     read -rp "Symbol [XAUUSD]: " Y; Y=${Y:-XAUUSD}
     umask 077
     printf 'MT5_LOGIN=%s\nMT5_PASSWORD=%q\nMT5_SERVER=%s\nMT5_SYMBOL=%s\n' "$L" "$P" "$S" "$Y" > "$ENVF"
