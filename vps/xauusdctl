@@ -7,8 +7,10 @@ ENVF="$BASE/config/account.env"
 
 [ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }
 
+logdir(){ # case-insensitive: MQL5/Logs or MQL5/logs
+  find "$MT5DIR/MQL5" -maxdepth 1 -type d -iname logs 2>/dev/null | head -1; }
 mt5log(){ # newest MT5 log in a folder, UTF-16 -> UTF-8
-  local f; f=$(ls -t "$1"/*.log 2>/dev/null | head -1)
+  local f; f=$(ls -t "$1"/[0-9]*.log 2>/dev/null | head -1)
   [ -n "$f" ] && iconv -f UTF-16LE -t UTF-8 "$f" 2>/dev/null | tr -d '\r' | tail -n "${2:-40}"
 }
 
@@ -31,9 +33,9 @@ case "${1:-help}" in
   logs)
     echo "=== service ==="; tail -n 15 "$BASE/logs/run.log" 2>/dev/null
     echo; echo "=== terminal (login / connection) ==="; mt5log "$MT5DIR/logs" 15
-    echo; echo "=== bot (signals / trades) ==="; mt5log "$MT5DIR/MQL5/Logs" 40;;
+    echo; echo "=== bot (signals / trades) ==="; mt5log "$(logdir)" 40;;
   live)
-    f=$(ls -t "$MT5DIR"/MQL5/Logs/*.log 2>/dev/null | head -1)
+    f=$(ls -t "$(logdir)"/[0-9]*.log 2>/dev/null | head -1)
     [ -n "$f" ] || { echo "No bot log yet"; exit 1; }
     tail -f "$f" | iconv -f UTF-16LE -t UTF-8 | tr -d '\r';;
   update)

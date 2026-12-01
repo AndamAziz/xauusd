@@ -61,6 +61,11 @@ else
 fi
 log "Compile OK"
 
+# broker server list (copied from a Windows MT5: Data Folder/config/servers.dat)
+if [ -f "$BASE/upload/servers.dat" ]; then
+  for d in Config config; do mkdir -p "$MT5DIR/$d"; cp -f "$BASE/upload/servers.dat" "$MT5DIR/$d/servers.dat"; done
+fi
+
 # startup config (login + attach EA to XAUUSD M15 + allow algo trading)
 INI="$MT5DIR/config/xauusd-start.ini"
 umask 077
