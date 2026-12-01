@@ -27,36 +27,38 @@ input bool            InpDemoOnly        = false;     // true = trade ONLY on de
 
 //--- Strategy
 input group "Strategy"
-input ENUM_TIMEFRAMES InpEntryTF         = PERIOD_M15; // Entry timeframe
-input ENUM_TIMEFRAMES InpTrendTF         = PERIOD_H1;  // Trend timeframe
+input ENUM_TIMEFRAMES InpEntryTF         = PERIOD_M5;  // Entry timeframe (scalping)
+input ENUM_TIMEFRAMES InpTrendTF         = PERIOD_M15; // Trend timeframe
 input int             InpFastEMA         = 20;         // Entry fast EMA
 input int             InpSlowEMA         = 50;         // Entry slow EMA / trend fast EMA
 input int             InpTrendEMA        = 200;        // Trend slow EMA
 input int             InpRSIPeriod       = 14;         // RSI period
-input double          InpRSIBuyMin       = 50.0;       // RSI min for BUY
-input double          InpRSIBuyMax       = 70.0;       // RSI max for BUY
-input double          InpRSISellMin      = 30.0;       // RSI min for SELL
-input double          InpRSISellMax      = 50.0;       // RSI max for SELL
+input double          InpRSIBuyMin       = 40.0;       // RSI min for BUY
+input double          InpRSIBuyMax       = 78.0;       // RSI max for BUY
+input double          InpRSISellMin      = 22.0;       // RSI min for SELL
+input double          InpRSISellMax      = 60.0;       // RSI max for SELL
 input int             InpADXPeriod       = 14;         // ADX period
-input double          InpMinADX          = 20.0;       // Minimum ADX (trend strength)
+input double          InpMinADX          = 18.0;       // Minimum ADX (trend strength)
 input int             InpATRPeriod       = 14;         // ATR period
-input double          InpMaxCandleATR    = 2.0;        // Skip if signal candle > N x ATR (news spike)
+input bool            InpUseBreakout     = true;       // Also trade momentum breakouts
+input int             InpBreakoutBars    = 6;          // Breakout of last N bars
+input double          InpMaxCandleATR    = 2.5;        // Skip if signal candle > N x ATR (news spike)
 
 //--- Risk
 input group "Risk management"
-input double          InpSL_ATR          = 1.5;        // Stop loss = N x ATR
-input double          InpTP_ATR          = 2.5;        // Take profit = N x ATR
-input double          InpBE_ATR          = 1.0;        // Move SL to breakeven after N x ATR profit
-input double          InpTrail_ATR       = 1.2;        // Trailing distance = N x ATR
+input double          InpSL_ATR          = 1.0;        // Stop loss = N x ATR
+input double          InpTP_ATR          = 1.3;        // Take profit = N x ATR
+input double          InpBE_ATR          = 0.6;        // Move SL to breakeven after N x ATR profit
+input double          InpTrail_ATR       = 0.6;        // Trailing distance = N x ATR
 input int             InpMaxSpreadPts    = 60;         // Max spread (points)
-input int             InpMaxTradesPerDay = 4;          // Max new trades per day
+input int             InpMaxTradesPerDay = 15;         // Max new trades per day
 input double          InpMaxDailyLossPct = 3.0;        // Stop trading for the day after this % loss
-input int             InpCooldownBars    = 3;          // Bars to wait after a trade closes
+input int             InpCooldownBars    = 2;          // Bars to wait after a trade closes
 
 //--- Time
 input group "Trading hours (broker server time)"
-input int             InpStartHour       = 9;          // Start hour
-input int             InpEndHour         = 21;         // End hour
+input int             InpStartHour       = 8;          // Start hour
+input int             InpEndHour         = 22;         // End hour
 input bool            InpFridayClose     = true;       // Close positions before the weekend
 input int             InpFridayCloseHour = 21;         // Friday close hour
 
@@ -255,17 +257,32 @@ int GetSignal(double &atr, string &info)
       return 0;
    }
 
-   bool trendUp = (tFast > tSlow && tc > tFast);
-   bool trendDn = (tFast < tSlow && tc < tFast);
+   bool trendUp = (tFast > tSlow);
+   bool trendDn = (tFast < tSlow);
    bool strong  = (adx >= InpMinADX);
    bool calm    = ((h - l) <= InpMaxCandleATR * atr);
 
-   bool buy  = trendUp && strong && calm && pdi > mdi && fast > slow &&
-               l <= fast && c > fast && c > o &&
+   // pullback to EMA20 in trend direction
+   bool pbBuy  = l <= fast && c > fast && c > o;
+   bool pbSell = h >= fast && c < fast && c < o;
+
+   // momentum breakout of the last N bars
+   bool boBuy = false, boSell = false;
+   if(InpUseBreakout && InpBreakoutBars > 1)
+   {
+      int ih = iHighest(g_sym, InpEntryTF, MODE_HIGH, InpBreakoutBars, 2);
+      int il = iLowest(g_sym,  InpEntryTF, MODE_LOW,  InpBreakoutBars, 2);
+      if(ih >= 0 && il >= 0)
+      {
+         boBuy  = (c > iHigh(g_sym, InpEntryTF, ih) && c > o && (c - o) >= 0.4 * atr);
+         boSell = (c < iLow(g_sym,  InpEntryTF, il) && c < o && (o - c) >= 0.4 * atr);
+      }
+   }
+
+   bool buy  = trendUp && strong && calm && pdi > mdi && fast > slow && (pbBuy || boBuy) &&
                rsi >= InpRSIBuyMin && rsi <= InpRSIBuyMax;
 
-   bool sell = trendDn && strong && calm && mdi > pdi && fast < slow &&
-               h >= fast && c < fast && c < o &&
+   bool sell = trendDn && strong && calm && mdi > pdi && fast < slow && (pbSell || boSell) &&
                rsi >= InpRSISellMin && rsi <= InpRSISellMax;
 
    string tr = trendUp ? "UP" : (trendDn ? "DOWN" : "FLAT");
