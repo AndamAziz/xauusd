@@ -25,6 +25,14 @@ if ! pgrep -u "$(id -u)" -f "Xvfb $XDISPLAY" >/dev/null; then
 fi
 wineserver -k 2>/dev/null || true   # only kills THIS bot's wine processes
 
+# first run of a copied/fresh MT5: let the terminal unpack its standard MQL5 files
+if [ ! -f "$MT5DIR/MQL5/Include/Trade/Trade.mqh" ]; then
+  log "First start: unpacking MT5 standard files (about 2 min)..."
+  ( cd "$MT5DIR" && timeout 150 wine terminal64.exe /portable ) || true
+  wineserver -k 2>/dev/null || true
+  [ -f "$MT5DIR/MQL5/Include/Trade/Trade.mqh" ] || log "WARNING: MQL5/Include still missing"
+fi
+
 # copy + compile EA
 mkdir -p "$MT5DIR/MQL5/Experts/XAUUSD" "$MT5DIR/config"
 cp "$BASE/repo/mql5/XAUUSD_SmartBot.mq5" "$MT5DIR/MQL5/Experts/XAUUSD/"

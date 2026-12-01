@@ -26,10 +26,20 @@ wine reg add 'HKCU\Software\Wine' /v Version /t REG_SZ /d win10 /f >>"$LOG" 2>&1
 
 find_terminal(){ find "$WINEPREFIX/drive_c" -iname terminal64.exe 2>/dev/null | head -1; }
 
-# ---- Plan B: folder uploaded from a Windows PC ----
-if [ ! -f "$MT5DIR/terminal64.exe" ] && [ -f "$BASE/upload/MetaTrader 5/terminal64.exe" ]; then
-  say "Using MT5 folder uploaded to $BASE/upload ..."
-  mkdir -p "$PF"; cp -a "$BASE/upload/MetaTrader 5" "$PF/"
+# ---- Plan B: MT5 folder (or .zip of it) uploaded from a Windows PC ----
+if [ ! -f "$MT5DIR/terminal64.exe" ]; then
+  ZIP=$(ls -t "$BASE"/upload/*.zip 2>/dev/null | head -1)
+  if [ -n "$ZIP" ]; then
+    say "Unpacking $ZIP ..."
+    rm -rf "$BASE/upload/unzipped"; mkdir -p "$BASE/upload/unzipped"
+    unzip -q -o "$ZIP" -d "$BASE/upload/unzipped" >>"$LOG" 2>&1 || say "unzip reported a problem"
+  fi
+  SRC=$(find "$BASE/upload" -iname terminal64.exe 2>/dev/null | head -1)
+  if [ -n "$SRC" ]; then
+    say "Using uploaded MT5 folder: $(dirname "$SRC")"
+    mkdir -p "$MT5DIR"
+    cp -a "$(dirname "$SRC")"/. "$MT5DIR"/
+  fi
 fi
 
 # ---- Plan A: official installer ----

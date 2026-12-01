@@ -36,7 +36,7 @@ dpkg --add-architecture i386
 # remove a half-added WineHQ repo from an earlier failed run
 command -v wine >/dev/null 2>&1 || rm -f /etc/apt/sources.list.d/winehq-*.sources /etc/apt/keyrings/winehq-archive.key
 apt-get update -y
-apt-get install -y --no-upgrade wget git ca-certificates gnupg xvfb x11vnc cabextract psmisc
+apt-get install -y --no-upgrade wget git ca-certificates gnupg xvfb x11vnc cabextract psmisc unzip
 
 WINE_SRC="/etc/apt/sources.list.d/winehq-${VERSION_CODENAME}.sources"
 WINE_KEY="/etc/apt/keyrings/winehq-archive.key"
