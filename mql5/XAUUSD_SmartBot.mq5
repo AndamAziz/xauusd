@@ -6,7 +6,7 @@
 //|  - ATR stop loss / take profit, breakeven, trailing stop         |
 //|  - Spread, hours, daily-loss, max-trades, cooldown filters       |
 //|  - Fixed lot (default 0.01), one position at a time              |
-//|  - Demo-only safety switch (ON by default)                       |
+//|  - Works on DEMO and REAL accounts (InpDemoOnly = false)         |
 //+------------------------------------------------------------------+
 #property copyright "AndamAziz"
 #property link      "https://github.com/AndamAziz/xauusd"
@@ -23,7 +23,7 @@ input ulong           InpMagic           = 20261201;  // Magic number (identifie
 input double          InpLots            = 0.01;      // Fixed lot size
 input bool            InpAllowBuy        = true;      // Allow BUY trades
 input bool            InpAllowSell       = true;      // Allow SELL trades
-input bool            InpDemoOnly        = true;      // Safety: trade ONLY on demo accounts
+input bool            InpDemoOnly        = false;     // true = trade ONLY on demo accounts
 
 //--- Strategy
 input group "Strategy"

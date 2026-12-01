@@ -4,7 +4,7 @@
 Automatic BUY/SELL Expert Advisor for gold on MT5, fixed lot 0.01. Tested target: **Vantage demo**.
 
 > ⚠️ هیچ بۆتێک بێ هەڵە نییە. هەندێک مامەڵە بە زیان دادەخرێن. سەرەتا تەنها لە **DEMO** تاقی بکەرەوە.
-> No bot is loss-free. The `InpDemoOnly` switch is ON by default, so it refuses to trade on a real account.
+> No bot is loss-free. Works on **demo and real** accounts. Test on demo first.
 
 ## چۆن بڕیار دەدات / Strategy
 | بەش | ڕێسا |
