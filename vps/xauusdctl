@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# xauusd - control command for the isolated XAUUSD SmartBot
+BASE="/opt/XAUUSD"
+BOT_USER="xauusd"
+MT5DIR="$BASE/wine/drive_c/Program Files/MetaTrader 5"
+ENVF="$BASE/config/account.env"
+
+[ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }
+
+mt5log(){ # newest MT5 log in a folder, UTF-16 -> UTF-8
+  local f; f=$(ls -t "$1"/*.log 2>/dev/null | head -1)
+  [ -n "$f" ] && iconv -f UTF-16LE -t UTF-8 "$f" 2>/dev/null | tr -d '\r' | tail -n "${2:-40}"
+}
+
+case "${1:-help}" in
+  account)
+    read -rp "Vantage DEMO login number: " L
+    read -rsp "Password: " P; echo
+    read -rp "Server [VantageInternational-Demo]: " S; S=${S:-VantageInternational-Demo}
+    read -rp "Symbol [XAUUSD]: " Y; Y=${Y:-XAUUSD}
+    umask 077
+    printf 'MT5_LOGIN=%s\nMT5_PASSWORD=%q\nMT5_SERVER=%s\nMT5_SYMBOL=%s\n' "$L" "$P" "$S" "$Y" > "$ENVF"
+    chown "$BOT_USER:$BOT_USER" "$ENVF"; chmod 600 "$ENVF"
+    echo "Saved. Now run: xauusd start  (or xauusd restart)";;
+  start)   systemctl start xauusd; sleep 3; systemctl --no-pager status xauusd | head -5;;
+  stop)    systemctl stop xauusd; echo "Stopped";;
+  restart) systemctl restart xauusd; sleep 3; systemctl --no-pager status xauusd | head -5;;
+  status)
+    systemctl --no-pager status xauusd | head -8
+    echo; echo "--- RAM/CPU of bot ---"; ps -u "$BOT_USER" -o pid,%cpu,%mem,rss,comm --sort=-rss | head -6;;
+  logs)
+    echo "=== service ==="; tail -n 15 "$BASE/logs/run.log" 2>/dev/null
+    echo; echo "=== terminal (login / connection) ==="; mt5log "$MT5DIR/logs" 15
+    echo; echo "=== bot (signals / trades) ==="; mt5log "$MT5DIR/MQL5/Logs" 40;;
+  live)
+    f=$(ls -t "$MT5DIR"/MQL5/Logs/*.log 2>/dev/null | head -1)
+    [ -n "$f" ] || { echo "No bot log yet"; exit 1; }
+    tail -f "$f" | iconv -f UTF-16LE -t UTF-8 | tr -d '\r';;
+  update)
+    runuser -u "$BOT_USER" -- git -C "$BASE/repo" pull --ff-only && chmod +x "$BASE"/repo/vps/*.sh "$BASE/repo/vps/xauusdctl"
+    systemctl restart xauusd; sleep 3; tail -n 8 "$BASE/logs/run.log";;
+  vnc)
+    echo "Screen view on 127.0.0.1:5977 (only through SSH tunnel). Ctrl+C to close."
+    echo "On your PC: ssh -L 5977:localhost:5977 root@YOUR_VPS_IP  then open VNC viewer -> localhost:5977"
+    runuser -u "$BOT_USER" -- x11vnc -display :77 -localhost -rfbport 5977 -nopw -forever -quiet;;
+  uninstall)
+    read -rp "Remove the XAUUSD bot completely? (yes/no): " A; [ "$A" = yes ] || exit 0
+    systemctl disable --now xauusd 2>/dev/null
+    rm -f /etc/systemd/system/xauusd.service /usr/local/bin/xauusd
+    systemctl daemon-reload
+    pkill -u "$BOT_USER" 2>/dev/null; sleep 2
+    userdel "$BOT_USER" 2>/dev/null; rm -rf "$BASE"
+    echo "Removed. (Wine package left installed, it does not run by itself.)";;
+  *)
+    echo "xauusd account | start | stop | restart | status | logs | live | update | vnc | uninstall";;
+esac
