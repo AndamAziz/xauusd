@@ -34,20 +34,30 @@ fi
 export DEBIAN_FRONTEND=noninteractive
 g "Installing Wine + Xvfb (existing packages are not upgraded)..."
 dpkg --add-architecture i386
+# remove a half-added WineHQ repo from an earlier failed run
+command -v wine >/dev/null 2>&1 || rm -f /etc/apt/sources.list.d/winehq-*.sources /etc/apt/keyrings/winehq-archive.key
 apt-get update -y
 apt-get install -y --no-upgrade wget git ca-certificates gnupg xvfb x11vnc cabextract psmisc
 
+WINE_SRC="/etc/apt/sources.list.d/winehq-${VERSION_CODENAME}.sources"
+WINE_KEY="/etc/apt/keyrings/winehq-archive.key"
+drop_winehq(){ rm -f "$WINE_SRC" "$WINE_KEY"; apt-get update -y || true; }
+distro_wine(){ apt-get install -y --no-upgrade wine wine64 \
+                 || apt-get install -y --no-upgrade wine; apt-get install -y --no-upgrade wine32:i386 || true; }
+
 if ! command -v wine >/dev/null 2>&1; then
+  apt-get install -y --no-upgrade gpg
   mkdir -pm755 /etc/apt/keyrings
-  if wget -qO /etc/apt/keyrings/winehq-archive.key https://dl.winehq.org/wine-builds/winehq.key \
-     && wget -qO "/etc/apt/sources.list.d/winehq-${VERSION_CODENAME}.sources" \
-        "https://dl.winehq.org/wine-builds/${ID}/dists/${VERSION_CODENAME}/winehq-${VERSION_CODENAME}.sources"; then
-    apt-get update -y
-    apt-get install -y --no-upgrade --install-recommends winehq-stable \
-      || { g "WineHQ failed, using distro wine"; rm -f "/etc/apt/sources.list.d/winehq-${VERSION_CODENAME}.sources"; apt-get update -y; apt-get install -y --no-upgrade wine wine64 wine32; }
+  # key must be de-armored (binary) or apt ignores it
+  if wget -qO- https://dl.winehq.org/wine-builds/winehq.key | gpg --dearmor --yes -o "$WINE_KEY" \
+     && wget -qO "$WINE_SRC" "https://dl.winehq.org/wine-builds/${ID}/dists/${VERSION_CODENAME}/winehq-${VERSION_CODENAME}.sources" \
+     && apt-get update -y \
+     && apt-get install -y --no-upgrade --install-recommends winehq-stable; then
+    g "WineHQ stable installed"
   else
-    rm -f "/etc/apt/sources.list.d/winehq-${VERSION_CODENAME}.sources"
-    apt-get install -y --no-upgrade wine wine64 wine32
+    g "WineHQ repo not usable here - using Ubuntu's own wine"
+    drop_winehq
+    distro_wine
   fi
 fi
 command -v wine >/dev/null || r "Wine install failed"
