@@ -11,7 +11,6 @@ BASE="/opt/XAUUSD"
 BOT_USER="xauusd"
 REPO_URL="https://github.com/AndamAziz/xauusd.git"
 XDISPLAY=":77"
-MT5_URL="https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
 
 g(){ echo -e "\e[32m[XAUUSD]\e[0m $*"; }
 r(){ echo -e "\e[31m[XAUUSD ERROR]\e[0m $*" >&2; exit 1; }
@@ -65,7 +64,7 @@ g "Wine: $(wine --version)"
 
 # ---------- user + folders ----------
 id "$BOT_USER" >/dev/null 2>&1 || useradd --system --create-home --home-dir "$BASE/home" --shell /usr/sbin/nologin "$BOT_USER"
-mkdir -p "$BASE"/{config,logs,cache,home}
+mkdir -p "$BASE"/{config,logs,cache,home,upload}
 if [ -d "$BASE/repo/.git" ]; then
   git -C "$BASE/repo" pull --ff-only
 else
@@ -75,32 +74,10 @@ chmod +x "$BASE"/repo/vps/*.sh "$BASE/repo/vps/xauusdctl"
 chown -R "$BOT_USER:$BOT_USER" "$BASE"
 chmod 700 "$BASE/config"
 
-# ---------- wine prefix + MT5 (as xauusd user, private display) ----------
-cat > "$BASE/cache/setup-mt5.sh" <<EOF
-#!/usr/bin/env bash
-set -e
-export WINEPREFIX="$BASE/wine" WINEARCH=win64 WINEDEBUG=-all DISPLAY="$XDISPLAY" HOME="$BASE/home"
-Xvfb "$XDISPLAY" -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 &
-XPID=\$!
-sleep 2
-wineboot --init
-wine reg add "HKCU\\\\Software\\\\Wine" /v Version /t REG_SZ /d win10 /f >/dev/null
-MT5="\$WINEPREFIX/drive_c/Program Files/MetaTrader 5/terminal64.exe"
-if [ ! -f "\$MT5" ]; then
-  wget -qO "$BASE/cache/mt5setup.exe" "$MT5_URL"
-  wine "$BASE/cache/mt5setup.exe" /auto &
-  for i in \$(seq 1 120); do [ -f "\$MT5" ] && break; sleep 5; done
-  sleep 25
-fi
-wineserver -k || true
-kill \$XPID 2>/dev/null || true
-[ -f "\$MT5" ] || { echo "MT5 install failed"; exit 1; }
-echo "MT5 installed OK"
-EOF
-chmod +x "$BASE/cache/setup-mt5.sh"
-chown "$BOT_USER:$BOT_USER" "$BASE/cache/setup-mt5.sh"
-g "Installing MetaTrader 5 inside Wine (takes 3-10 minutes)..."
-runuser -u "$BOT_USER" -- "$BASE/cache/setup-mt5.sh" || r "MetaTrader 5 install failed"
+# ---------- MT5 inside the bot's own wine prefix ----------
+g "Installing MetaTrader 5 inside Wine (can take up to 15 minutes)..."
+runuser -u "$BOT_USER" -- env BASE="$BASE" XDISPLAY="$XDISPLAY" bash "$BASE/repo/vps/setup-mt5.sh" \
+  || r "MetaTrader 5 install failed - send a photo of: tail -n 30 $BASE/logs/mt5-install.log"
 
 # ---------- account file template ----------
 if [ ! -f "$BASE/config/account.env" ]; then
