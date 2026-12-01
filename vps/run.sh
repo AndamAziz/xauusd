@@ -33,19 +33,32 @@ if [ ! -f "$MT5DIR/MQL5/Include/Trade/Trade.mqh" ]; then
   [ -f "$MT5DIR/MQL5/Include/Trade/Trade.mqh" ] || log "WARNING: MQL5/Include still missing"
 fi
 
-# copy + compile EA
-mkdir -p "$MT5DIR/MQL5/Experts/XAUUSD" "$MT5DIR/config"
-cp "$BASE/repo/mql5/XAUUSD_SmartBot.mq5" "$MT5DIR/MQL5/Experts/XAUUSD/"
-rm -f "$MT5DIR/MQL5/Experts/XAUUSD/XAUUSD_SmartBot.ex5" "$MT5DIR/MQL5/Experts/XAUUSD/compile.log"
-log "Compiling EA..."
-ME=$(cd "$MT5DIR" && ls | grep -i "^metaeditor64.exe$" | head -1)
-( cd "$MT5DIR" && timeout 180 wine "${ME:-metaeditor64.exe}" /portable \
-    /compile:"$WIN_MT5\\MQL5\\Experts\\XAUUSD\\XAUUSD_SmartBot.mq5" \
-    /log:"$WIN_MT5\\MQL5\\Experts\\XAUUSD\\compile.log" ) || true
-if [ -f "$MT5DIR/MQL5/Experts/XAUUSD/compile.log" ]; then
-  iconv -f UTF-16LE -t UTF-8 "$MT5DIR/MQL5/Experts/XAUUSD/compile.log" 2>/dev/null | tr -d '\r' | tail -5 | tee -a "$LOG" || true
+# copy + compile EA (skip if already compiled from the same source)
+EXP="$MT5DIR/MQL5/Experts/XAUUSD"
+SRC="$BASE/repo/mql5/XAUUSD_SmartBot.mq5"
+mkdir -p "$EXP" "$MT5DIR/config"
+if [ -f "$EXP/XAUUSD_SmartBot.ex5" ] && cmp -s "$SRC" "$EXP/XAUUSD_SmartBot.mq5"; then
+  log "EA already compiled (source unchanged)"
+else
+  cp "$SRC" "$EXP/"
+  rm -f "$EXP/XAUUSD_SmartBot.ex5" "$EXP"/*.log
+  ME=$(cd "$MT5DIR" && ls | grep -i "^metaeditor64.exe$" | head -1); ME="${ME:-MetaEditor64.exe}"
+  REL='MQL5\Experts\XAUUSD\XAUUSD_SmartBot.mq5'
+  for MODE in "/portable" ""; do
+    log "Compiling EA ($ME $MODE)..."
+    # shellcheck disable=SC2086
+    ( cd "$MT5DIR" && timeout 180 wine "$ME" $MODE "/compile:$REL" /log ) >>"$BASE/logs/compile-wine.log" 2>&1 || true
+    sleep 2
+    [ -f "$EXP/XAUUSD_SmartBot.ex5" ] && break
+  done
+  for f in "$EXP"/*.log "$MT5DIR"/*.log; do
+    [ -f "$f" ] && iconv -f UTF-16LE -t UTF-8 "$f" 2>/dev/null | tr -d '\r' | grep -iE "error|warning|result|compil" | tail -8 | tee -a "$LOG"
+  done
+  if [ ! -f "$EXP/XAUUSD_SmartBot.ex5" ]; then
+    log "COMPILE FAILED. wine output:"; tail -n 15 "$BASE/logs/compile-wine.log" | tee -a "$LOG"
+    sleep 120; exit 1
+  fi
 fi
-[ -f "$MT5DIR/MQL5/Experts/XAUUSD/XAUUSD_SmartBot.ex5" ] || { log "COMPILE FAILED - see compile log above"; exit 1; }
 log "Compile OK"
 
 # startup config (login + attach EA to XAUUSD M15 + allow algo trading)
