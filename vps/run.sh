@@ -38,7 +38,8 @@ mkdir -p "$MT5DIR/MQL5/Experts/XAUUSD" "$MT5DIR/config"
 cp "$BASE/repo/mql5/XAUUSD_SmartBot.mq5" "$MT5DIR/MQL5/Experts/XAUUSD/"
 rm -f "$MT5DIR/MQL5/Experts/XAUUSD/XAUUSD_SmartBot.ex5" "$MT5DIR/MQL5/Experts/XAUUSD/compile.log"
 log "Compiling EA..."
-( cd "$MT5DIR" && timeout 180 wine metaeditor64.exe /portable \
+ME=$(cd "$MT5DIR" && ls | grep -i "^metaeditor64.exe$" | head -1)
+( cd "$MT5DIR" && timeout 180 wine "${ME:-metaeditor64.exe}" /portable \
     /compile:"$WIN_MT5\\MQL5\\Experts\\XAUUSD\\XAUUSD_SmartBot.mq5" \
     /log:"$WIN_MT5\\MQL5\\Experts\\XAUUSD\\compile.log" ) || true
 if [ -f "$MT5DIR/MQL5/Experts/XAUUSD/compile.log" ]; then

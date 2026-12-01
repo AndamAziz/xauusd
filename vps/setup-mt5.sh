@@ -73,7 +73,7 @@ fi
 wineserver -k 2>/dev/null || true
 pkill -u "$(id -u)" -f "Xvfb $XDISPLAY" 2>/dev/null || true
 
-if [ -f "$MT5DIR/terminal64.exe" ] && [ -f "$MT5DIR/metaeditor64.exe" ]; then
+if [ -n "$(find -L "$MT5DIR" -maxdepth 1 -iname terminal64.exe)" ] && [ -n "$(find -L "$MT5DIR" -maxdepth 1 -iname metaeditor64.exe)" ]; then
   say "MT5 installed OK"
   exit 0
 fi
