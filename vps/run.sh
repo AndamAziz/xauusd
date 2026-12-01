@@ -73,4 +73,6 @@ printf '%s\r\n' \
 log "Starting MetaTrader 5 (account $MT5_LOGIN @ $MT5_SERVER, $MT5_SYMBOL)"
 cd "$MT5DIR"
 wine terminal64.exe /portable '/config:config\xauusd-start.ini'
+# MT5 can restart itself (LiveUpdate) - keep the service alive while any of its processes run
+wineserver -w 2>/dev/null || true
 log "MetaTrader 5 exited"
