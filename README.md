@@ -4,7 +4,7 @@
 Automatic BUY/SELL Expert Advisor for gold on MT5, fixed lot 0.01. Tested target: **Vantage demo**.
 
 > ⚠️ هیچ بۆتێک بێ هەڵە نییە. هەندێک مامەڵە بە زیان دادەخرێن. سەرەتا تەنها لە **DEMO** تاقی بکەرەوە.
-> No bot is loss-free. Works on **demo and real** accounts. Test on demo first.
+> No bot is loss-free. v2.2 is **DEMO-ONLY by default**: on a real account it refuses to start (the reason is written to the log). Real money needs a deliberate code change (`InpDemoOnly=false` AND `InpRealConfirm="I_ACCEPT_REAL_RISK"`).
 
 ## چۆن بڕیار دەدات / Strategy (v2)
 | بەش | ڕێسا |
@@ -44,3 +44,10 @@ xauusd start
 
 ## Windows / PC
 `mql5/XAUUSD_SmartBot.mq5` → MT5 → File → Open Data Folder → `MQL5/Experts` → MetaEditor → Compile → ڕایبکێشە سەر چارتی XAUUSD M15 → Algo Trading ON.
+
+## v2.2 (risk hardening + diagnostics)
+- Demo-only guard (OnInit + every trade attempt). REAL accounts are blocked and logged.
+- Daily loss = closed profit+swap+commission+fee **plus open positions**. Soft limit (25) stops new trades, hard limit (35) closes only this bot's positions (magic 20261201).
+- History is read from the broker on every check. If it cannot be read, new entries are blocked (fail-closed) and the reason/time is logged.
+- Restart with an open position: the position is found again, logged, and managed (breakeven/trailing); no new trade.
+- Diagnostics: one DIAG + RISK line per M5 bar, order/close details with reason, and CSV files in `MQL5/Files`: `XAUUSD_SmartBot_v22_bars.csv`, `XAUUSD_SmartBot_v22_trades.csv`.

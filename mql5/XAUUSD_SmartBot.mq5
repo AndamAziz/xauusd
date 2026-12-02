@@ -1,21 +1,27 @@
 //+------------------------------------------------------------------+
 //|                                              XAUUSD_SmartBot.mq5 |
 //|  Gold (XAUUSD) trend-following Expert Advisor for MetaTrader 5   |
-//|  v2: smarter entries (no chasing), swing stop loss, loss guards  |
+//|  v2.2: demo-only guard, fail-closed limits, full diagnostics     |
 //|  - M15 trend filter (EMA50 / EMA200), M5 pullback entry          |
 //|  - Anti-chase: needs room to move, not extended, calm volatility |
 //|  - Swing-based stop loss, ATR take profit, breakeven, trailing   |
 //|  - Spread, hours, daily-loss ($ and %), loss-streak pause        |
 //|  - Fixed lot (default 0.01), one position at a time              |
-//|  - Works on DEMO and REAL accounts (InpDemoOnly = false)         |
+//|  - DEMO only by default. REAL needs InpDemoOnly=false AND the    |
+//|    InpRealConfirm key (deliberate, written in the code)          |
 //+------------------------------------------------------------------+
 #property copyright "AndamAziz"
 #property link      "https://github.com/AndamAziz/xauusd"
-#property version   "2.10"
+#property version   "2.20"
 #property description "XAUUSD Smart Bot - automatic BUY/SELL on gold, fixed lot."
 
 #include <Trade\Trade.mqh>
 #include <Trade\PositionInfo.mqh>
+
+#define EA_VERSION   "v2.2"
+#define REAL_KEY     "I_ACCEPT_REAL_RISK"
+#define BARS_FILE    "XAUUSD_SmartBot_v22_bars.csv"
+#define TRADES_FILE  "XAUUSD_SmartBot_v22_trades.csv"
 
 //--- General
 input group "General"
@@ -24,7 +30,8 @@ input ulong           InpMagic           = 20261201;  // Magic number (identifie
 input double          InpLots            = 0.01;      // Fixed lot size
 input bool            InpAllowBuy        = true;      // Allow BUY trades
 input bool            InpAllowSell       = true;      // Allow SELL trades
-input bool            InpDemoOnly        = false;     // true = trade ONLY on demo accounts
+input bool            InpDemoOnly        = true;      // true = trade ONLY on demo accounts (safe default)
+input string          InpRealConfirm     = "";        // REAL account also needs: InpDemoOnly=false AND this = I_ACCEPT_REAL_RISK
 
 //--- Strategy
 input group "Strategy"
@@ -65,7 +72,8 @@ input double          InpTrailStepATR    = 0.1;        // Move the trailing stop
 input int             InpMaxSpreadPts    = 60;         // Max spread (points)
 input int             InpMaxTradesPerDay = 15;         // Max new trades per day
 input double          InpMaxDailyLossPct = 3.0;        // Stop trading for the day after this % loss
-input double          InpMaxDailyLossUSD = 25.0;       // Stop trading for the day after this much loss in account currency (0 = off)
+input double          InpMaxDailyLossUSD = 25.0;       // SOFT limit: no new trades after this much loss (account currency, 0 = off)
+input double          InpHardLossUSD     = 35.0;       // HARD limit: close this bot's open positions at this much loss (0 = off)
 input int             InpMaxConsecLosses = 2;          // Pause after N losing trades in a row (0 = off)
 input int             InpLossPauseMin    = 45;         // Pause length in minutes
 input int             InpCooldownBars    = 2;          // Bars to wait after a trade closes
@@ -91,6 +99,35 @@ int           hADX       = INVALID_HANDLE;
 int           hATR       = INVALID_HANDLE;
 datetime      g_lastBar  = 0;
 string        g_filter   = "";   // why a trend signal was filtered out (for the log)
+
+// risk state (always read from broker history, never kept only in memory)
+bool          g_histOK     = false;   // false = history not readable -> NO new entries (fail-closed)
+string        g_histErr    = "";
+datetime      g_histFailAt = 0;
+datetime      g_histLogAt  = 0;
+datetime      g_startTime  = 0;
+ulong         g_nextRisk   = 0;
+int           g_trades     = 0;
+double        g_closedPL   = 0.0;
+double        g_floating   = 0.0;
+double        g_dayLoss    = 0.0;      // closed (profit+swap+commission+fee) + open positions
+datetime      g_lastClose  = 0;
+int           g_consec     = 0;
+datetime      g_hardDay    = 0;        // day on which the hard limit was already acted on
+bool          g_atrWarned  = false;
+
+// per-bar diagnostics
+struct DiagT
+{
+   bool     valid;
+   double   o, h, l, c, fast, slow, rsi, adx, pdi, mdi, atr, avgAtr, tc, tMid, tFast, tSlow;
+   double   lowN, highN, roomBuyAtr, roomSellAtr, extAtr;
+   bool     fastUp, fastDn, momUp, momDn, trendUp, trendDn, strong, calm;
+   bool     pbBuy, pbSell, boBuy, boSell, volOK;
+   string   fails;
+};
+DiagT         g_d;
+bool          g_fileWarned = false;
 
 //+------------------------------------------------------------------+
 //| Find the gold symbol (handles broker suffixes like XAUUSD+, .r)  |
@@ -173,31 +210,94 @@ datetime DayStart()
 }
 
 //+------------------------------------------------------------------+
-//| Today's trades count, closed P/L and last close time             |
+string Fm(const double v, const int d = 2) { return DoubleToString(v, d); }
+string Bs(const bool b) { return b ? "1" : "0"; }
+
 //+------------------------------------------------------------------+
-void DayStats(int &tradesToday, double &closedPL, datetime &lastClose, int &consecLoss)
+//| Append one line to a CSV/text file in MQL5/Files                 |
+//+------------------------------------------------------------------+
+void AppendFile(const string name, const string header, const string line)
+{
+   int h = FileOpen(name, FILE_READ | FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   if(h == INVALID_HANDLE)
+   {
+      if(!g_fileWarned)
+      {
+         g_fileWarned = true;
+         Print("WARNING: cannot write file ", name, ", error ", GetLastError());
+      }
+      return;
+   }
+   if(FileSize(h) == 0)
+      FileWriteString(h, header + "\r\n");
+   FileSeek(h, 0, SEEK_END);
+   FileWriteString(h, line + "\r\n");
+   FileClose(h);
+}
+
+//+------------------------------------------------------------------+
+void TradeCsv(const string ev, const ulong ticket, const string side, const double vol, const double price,
+              const double sl, const double tp, const double atr, const string reason,
+              const double profit, const double swap, const double comm, const double fee, const string note)
+{
+   string line = TimeToString(TimeCurrent(), TIME_DATE | TIME_SECONDS) + "," +
+                 TimeToString(TimeGMT(), TIME_DATE | TIME_SECONDS) + "," + ev + "," +
+                 IntegerToString((long)ticket) + "," + side + "," + Fm(vol, 2) + "," + Fm(price, 2) + "," +
+                 Fm(sl, 2) + "," + Fm(tp, 2) + "," + Fm(atr, 2) + "," + reason + "," +
+                 Fm(profit, 2) + "," + Fm(swap, 2) + "," + Fm(comm, 2) + "," + Fm(fee, 2) + "," +
+                 Fm(profit + swap + comm + fee, 2) + "," + note;
+   AppendFile(TRADES_FILE,
+              "time_server,time_utc,event,ticket,side,volume,price,sl,tp,atr,reason,profit,swap,commission,fee,net,note",
+              line);
+}
+
+//+------------------------------------------------------------------+
+//| Today's trades count, closed P/L (profit+swap+commission+fee),   |
+//| last close time, losing streak.                                  |
+//| Returns false if history is NOT reliably readable (fail-closed). |
+//+------------------------------------------------------------------+
+bool DayStats(int &tradesToday, double &closedPL, datetime &lastClose, int &consecLoss, string &err)
 {
    consecLoss  = 0;
    tradesToday = 0;
    closedPL    = 0.0;
    lastClose   = 0;
+   err         = "";
    datetime ds = DayStart();
+   ResetLastError();
    if(!HistorySelect(ds - 86400, TimeCurrent() + 60))
-      return;
+   {
+      err = StringFormat("HistorySelect failed, error %d", GetLastError());
+      return false;
+   }
    int n = HistoryDealsTotal();
+   if(n < 0)
+   {
+      err = "HistoryDealsTotal returned a negative number";
+      return false;
+   }
+   ulong entryPos[];
+   int   ne = 0;
    for(int i = 0; i < n; i++)
    {
       ulong d = HistoryDealGetTicket(i);
-      if(d == 0) continue;
+      if(d == 0)
+      {
+         err = StringFormat("HistoryDealGetTicket(%d) failed, error %d", i, GetLastError());
+         return false;
+      }
       if(HistoryDealGetString(d, DEAL_SYMBOL) != g_sym) continue;
       if((ulong)HistoryDealGetInteger(d, DEAL_MAGIC) != InpMagic) continue;
       datetime tm    = (datetime)HistoryDealGetInteger(d, DEAL_TIME);
       long     entry = HistoryDealGetInteger(d, DEAL_ENTRY);
       double   pl    = HistoryDealGetDouble(d, DEAL_PROFIT)
                      + HistoryDealGetDouble(d, DEAL_SWAP)
-                     + HistoryDealGetDouble(d, DEAL_COMMISSION);
+                     + HistoryDealGetDouble(d, DEAL_COMMISSION)
+                     + HistoryDealGetDouble(d, DEAL_FEE);
       if(entry == DEAL_ENTRY_IN)
       {
+         ArrayResize(entryPos, ne + 1);
+         entryPos[ne++] = (ulong)HistoryDealGetInteger(d, DEAL_POSITION_ID);
          if(tm >= ds) { tradesToday++; closedPL += pl; }
       }
       else
@@ -207,6 +307,94 @@ void DayStats(int &tradesToday, double &closedPL, datetime &lastClose, int &cons
          if(pl < 0.0)      consecLoss++;
          else if(pl > 0.0) consecLoss = 0;
       }
+   }
+   // consistency: every open position of this bot opened in the window must have its entry deal in history
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      if(!posi.SelectByIndex(i)) continue;
+      if(posi.Symbol() != g_sym || (ulong)posi.Magic() != InpMagic) continue;
+      if(posi.Time() < ds - 86400) continue;
+      ulong pid = (ulong)posi.Identifier();
+      bool found = false;
+      for(int k = 0; k < ne; k++)
+         if(entryPos[k] == pid) { found = true; break; }
+      if(!found)
+      {
+         err = StringFormat("history incomplete: no entry deal for open position #%I64u", posi.Ticket());
+         return false;
+      }
+   }
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Close this bot's open positions only (never other bots/manual)   |
+//+------------------------------------------------------------------+
+void CloseAllMine(const string why)
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      if(!posi.SelectByIndex(i)) continue;
+      if(posi.Symbol() != g_sym || (ulong)posi.Magic() != InpMagic) continue;
+      ulong tk = posi.Ticket();
+      if(trade.PositionClose(tk))
+         PrintFormat("%s: closed #%I64u", why, tk);
+      else
+         PrintFormat("%s: close #%I64u FAILED: %u %s", why, tk, trade.ResultRetcode(), trade.ResultRetcodeDescription());
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Refresh risk state from broker history (every 5 s or forced).    |
+//+------------------------------------------------------------------+
+void RiskUpdate(const bool force)
+{
+   ulong now = GetTickCount64();
+   if(!force && now < g_nextRisk) return;
+   g_nextRisk = now + 5000;
+
+   int trades, consec; double closed; datetime lastClose; string err;
+   bool ok = DayStats(trades, closed, lastClose, consec, err);
+   if(!ok)
+   {
+      if(g_histOK || g_histLogAt == 0 || TimeCurrent() - g_histLogAt >= 60)
+      {
+         PrintFormat("HISTORY FAIL at %s (%d s after start): %s -> NEW ENTRIES BLOCKED until history is readable",
+                     TimeToString(TimeCurrent(), TIME_DATE | TIME_SECONDS), (int)(TimeCurrent() - g_startTime), err);
+         g_histLogAt = TimeCurrent();
+      }
+      if(g_histOK || g_histFailAt == 0) g_histFailAt = TimeCurrent();
+      g_histOK  = false;
+      g_histErr = err;
+      return;
+   }
+   if(!g_histOK)
+   {
+      if(g_histFailAt > 0)
+         PrintFormat("HISTORY OK again after %d s (trades today %d, closed P/L %.2f)",
+                     (int)(TimeCurrent() - g_histFailAt), trades, closed);
+      else
+         PrintFormat("HISTORY OK (trades today %d, closed P/L %.2f)", trades, closed);
+      g_histFailAt = 0;
+      g_histLogAt  = 0;
+   }
+   g_histOK    = true;
+   g_histErr   = "";
+   g_trades    = trades;
+   g_closedPL  = closed;
+   g_lastClose = lastClose;
+   g_consec    = consec;
+   g_floating  = FloatingPL();
+   g_dayLoss   = g_closedPL + g_floating;
+
+   // HARD limit: close this bot's own open positions
+   if(InpHardLossUSD > 0.0 && g_dayLoss <= -InpHardLossUSD && CountMine() > 0)
+   {
+      PrintFormat("HARD LOSS LIMIT: day loss %.2f <= -%.2f (closed %.2f, open %.2f). Closing the bot's positions.",
+                  g_dayLoss, InpHardLossUSD, g_closedPL, g_floating);
+      CloseAllMine("HARD LIMIT");
+      g_hardDay = DayStart();
+      g_nextRisk = 0;
    }
 }
 
@@ -235,6 +423,36 @@ bool IsFridayExit()
 }
 
 //+------------------------------------------------------------------+
+//| Demo-only guard. DEMO always passes. REAL/CONTEST needs a        |
+//| deliberate change in the code (two keys).                        |
+//+------------------------------------------------------------------+
+bool AccountGuard(string &why)
+{
+   if(!TerminalInfoInteger(TERMINAL_CONNECTED) || AccountInfoInteger(ACCOUNT_LOGIN) <= 0)
+   {
+      why = "account not known yet (terminal not connected)";
+      return false;
+   }
+   long mode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
+   if(mode == ACCOUNT_TRADE_MODE_DEMO)
+      return true;
+   string m = (mode == ACCOUNT_TRADE_MODE_REAL) ? "REAL" : "CONTEST";
+   if(InpDemoOnly)
+   {
+      why = StringFormat("BLOCKED: %s account %I64d @ %s - demo-only guard is ON (InpDemoOnly=true)",
+                         m, AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_SERVER));
+      return false;
+   }
+   if(InpRealConfirm != REAL_KEY)
+   {
+      why = StringFormat("BLOCKED: %s account %I64d @ %s - InpRealConfirm key is missing",
+                         m, AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_SERVER));
+      return false;
+   }
+   return true;
+}
+
+//+------------------------------------------------------------------+
 bool TradingAllowed(string &why)
 {
    if(!TerminalInfoInteger(TERMINAL_CONNECTED))      { why = "terminal not connected"; return false; }
@@ -242,20 +460,22 @@ bool TradingAllowed(string &why)
    if(!MQLInfoInteger(MQL_TRADE_ALLOWED))            { why = "EA not allowed to trade"; return false; }
    if(!AccountInfoInteger(ACCOUNT_TRADE_ALLOWED))    { why = "account trading disabled"; return false; }
    if(!AccountInfoInteger(ACCOUNT_TRADE_EXPERT))     { why = "broker disabled EA trading"; return false; }
-   if(InpDemoOnly && AccountInfoInteger(ACCOUNT_TRADE_MODE) != ACCOUNT_TRADE_MODE_DEMO)
-                                                     { why = "NOT a demo account (InpDemoOnly=true)"; return false; }
+   if(!AccountGuard(why))                            return false;
    if(SymbolInfoInteger(g_sym, SYMBOL_TRADE_MODE) != SYMBOL_TRADE_MODE_FULL)
                                                      { why = "symbol trading closed"; return false; }
    return true;
 }
 
 //+------------------------------------------------------------------+
-//| +1 = BUY, -1 = SELL, 0 = no trade                                |
+//| +1 = BUY, -1 = SELL, 0 = no trade. Fills g_d for the diagnostics |
 //+------------------------------------------------------------------+
 int GetSignal(double &atr, string &info)
 {
    double fast, slow, tFast, tSlow, tMid, rsi, adx, pdi, mdi;
    atr = 0.0;
+   g_filter = "";
+   g_d.valid = false;
+   g_d.fails = "";
    if(!GetVal(hFast, 0, 1, fast) || !GetVal(hSlow, 0, 1, slow) ||
       !GetVal(hTrendFast, 0, 1, tFast) || !GetVal(hTrendSlow, 0, 1, tSlow) ||
       !GetVal(hTrendMid, 0, 1, tMid) ||
@@ -263,7 +483,19 @@ int GetSignal(double &atr, string &info)
       !GetVal(hADX, 1, 1, pdi) || !GetVal(hADX, 2, 1, mdi) ||
       !GetVal(hATR, 0, 1, atr))
    {
-      info = "indicator data not ready";
+      string miss = "";
+      if(!GetVal(hFast, 0, 1, fast))      miss += "M5EMA20 ";
+      if(!GetVal(hSlow, 0, 1, slow))      miss += "M5EMA50 ";
+      if(!GetVal(hTrendFast, 0, 1, tFast)) miss += "M15EMA50 ";
+      if(!GetVal(hTrendSlow, 0, 1, tSlow)) miss += "M15EMA200 ";
+      if(!GetVal(hTrendMid, 0, 1, tMid))  miss += "M15EMA20 ";
+      if(!GetVal(hRSI, 0, 1, rsi))        miss += "RSI ";
+      if(!GetVal(hADX, 0, 1, adx))        miss += "ADX ";
+      if(!GetVal(hADX, 1, 1, pdi))        miss += "+DI ";
+      if(!GetVal(hADX, 2, 1, mdi))        miss += "-DI ";
+      if(!GetVal(hATR, 0, 1, atr))        miss += "ATR ";
+      info = "indicator data not ready: " + miss;
+      g_d.fails = "data not ready: " + miss;
       return 0;
    }
 
@@ -275,16 +507,18 @@ int GetSignal(double &atr, string &info)
    if(o <= 0.0 || c <= 0.0 || tc <= 0.0 || atr <= 0.0)
    {
       info = "price data not ready";
+      g_d.fails = "price data not ready";
       return 0;
    }
 
+   bool fastUp = false, fastDn = false, momUp = false, momDn = false;
    bool trendUp, trendDn;
    if(InpFastTrend)
    {
-      bool fastUp = (tMid > tFast) && (tc > tFast);
-      bool fastDn = (tMid < tFast) && (tc < tFast);
-      bool momUp  = (adx >= InpMomADX) && pdi > mdi && fast > slow && tc > tMid;
-      bool momDn  = (adx >= InpMomADX) && mdi > pdi && fast < slow && tc < tMid;
+      fastUp = (tMid > tFast) && (tc > tFast);
+      fastDn = (tMid < tFast) && (tc < tFast);
+      momUp  = (adx >= InpMomADX) && pdi > mdi && fast > slow && tc > tMid;
+      momDn  = (adx >= InpMomADX) && mdi > pdi && fast < slow && tc < tMid;
       trendUp = fastUp || momUp;
       trendDn = fastDn || momDn;
    }
@@ -302,7 +536,8 @@ int GetSignal(double &atr, string &info)
    bool calm    = ((h - l) <= InpMaxCandleATR * atr);
 
    // --- anti-chase filters ---
-   bool notExt = (MathAbs(c - fast) <= InpMaxExtATR * atr);
+   double ext  = MathAbs(c - fast);
+   bool notExt = (ext <= InpMaxExtATR * atr);
 
    double lowN = 0.0, highN = 0.0;
    int    iLN  = iLowest(g_sym,  InpEntryTF, MODE_LOW,  InpRoomBars, 1);
@@ -342,11 +577,11 @@ int GetSignal(double &atr, string &info)
       }
    }
 
-   bool buyBase  = trendUp && strong && calm && pdi > mdi && fast > slow && (pbBuy || boBuy) &&
-                   rsi >= InpRSIBuyMin && rsi <= InpRSIBuyMax;
+   bool rsiBuyOK  = (rsi >= InpRSIBuyMin  && rsi <= InpRSIBuyMax);
+   bool rsiSellOK = (rsi >= InpRSISellMin && rsi <= InpRSISellMax);
 
-   bool sellBase = trendDn && strong && calm && mdi > pdi && fast < slow && (pbSell || boSell) &&
-                   rsi >= InpRSISellMin && rsi <= InpRSISellMax;
+   bool buyBase  = trendUp && strong && calm && pdi > mdi && fast > slow && (pbBuy || boBuy) && rsiBuyOK;
+   bool sellBase = trendDn && strong && calm && mdi > pdi && fast < slow && (pbSell || boSell) && rsiSellOK;
 
    bool buy  = buyBase  && roomBuy  && notExt && volOK;
    bool sell = sellBase && roomSell && notExt && volOK;
@@ -360,6 +595,48 @@ int GetSignal(double &atr, string &info)
       else if(!volOK)  g_filter = "volatility too high";
    }
 
+   // every failed condition (not only the first), for the diagnostics
+   string fails = "";
+   if(!trendUp && !trendDn)
+      fails = "trend FLAT (neither or conflicting); ";
+   else
+   {
+      bool up = trendUp;
+      if(!strong) fails += "ADX below min; ";
+      if(!calm)   fails += "signal candle too big; ";
+      if(up)
+      {
+         if(!(pdi > mdi))        fails += "DI not bullish; ";
+         if(!(fast > slow))      fails += "M5 EMA20 not above EMA50; ";
+         if(!(pbBuy || boBuy))   fails += "no pullback/breakout; ";
+         if(!rsiBuyOK)           fails += "RSI outside BUY window; ";
+         if(!roomBuy)            fails += "no room to recent high; ";
+      }
+      else
+      {
+         if(!(mdi > pdi))        fails += "DI not bearish; ";
+         if(!(fast < slow))      fails += "M5 EMA20 not below EMA50; ";
+         if(!(pbSell || boSell)) fails += "no pullback/breakout; ";
+         if(!rsiSellOK)          fails += "RSI outside SELL window; ";
+         if(!roomSell)           fails += "no room to recent low; ";
+      }
+      if(!notExt) fails += "overextended from EMA20; ";
+      if(!volOK)  fails += "volatility too high; ";
+   }
+
+   g_d.valid = true;
+   g_d.o = o; g_d.h = h; g_d.l = l; g_d.c = c;
+   g_d.fast = fast; g_d.slow = slow; g_d.rsi = rsi; g_d.adx = adx; g_d.pdi = pdi; g_d.mdi = mdi;
+   g_d.atr = atr; g_d.avgAtr = avgAtr; g_d.tc = tc; g_d.tMid = tMid; g_d.tFast = tFast; g_d.tSlow = tSlow;
+   g_d.lowN = lowN; g_d.highN = highN;
+   g_d.roomBuyAtr  = (highN > 0.0) ? (highN - c) / atr : 0.0;
+   g_d.roomSellAtr = (lowN  > 0.0) ? (c - lowN)  / atr : 0.0;
+   g_d.extAtr = ext / atr;
+   g_d.fastUp = fastUp; g_d.fastDn = fastDn; g_d.momUp = momUp; g_d.momDn = momDn;
+   g_d.trendUp = trendUp; g_d.trendDn = trendDn; g_d.strong = strong; g_d.calm = calm;
+   g_d.pbBuy = pbBuy; g_d.pbSell = pbSell; g_d.boBuy = boBuy; g_d.boSell = boSell; g_d.volOK = volOK;
+   g_d.fails = fails;
+
    string tr = trendUp ? "UP" : (trendDn ? "DOWN" : "FLAT");
    info = StringFormat("trend=%s adx=%.1f rsi=%.1f atr=%.2f", tr, adx, rsi, atr);
 
@@ -371,10 +648,17 @@ int GetSignal(double &atr, string &info)
 //+------------------------------------------------------------------+
 bool OpenTrade(const int dir, const double atr)
 {
+   string gw = "";
+   if(!AccountGuard(gw))
+   {
+      Print(gw);
+      return false;
+   }
    double point   = SymbolInfoDouble(g_sym, SYMBOL_POINT);
    int    digits  = (int)SymbolInfoInteger(g_sym, SYMBOL_DIGITS);
    double minDist = (double)(SymbolInfoInteger(g_sym, SYMBOL_TRADE_STOPS_LEVEL) + 10) * point;
    double slDist  = atr * InpSL_ATR;
+   double swingRef = 0.0;
    if(InpUseSwingSL)
    {
       double ref = 0.0;
@@ -388,6 +672,7 @@ bool OpenTrade(const int dir, const double atr)
          int iH = iHighest(g_sym, InpEntryTF, MODE_HIGH, InpSwingBars, 1);
          if(iH >= 0) ref = iHigh(g_sym, InpEntryTF, iH);
       }
+      swingRef = ref;
       MqlTick t0;
       if(ref > 0.0 && SymbolInfoTick(g_sym, t0))
       {
@@ -425,16 +710,29 @@ bool OpenTrade(const int dir, const double atr)
          return false;
       }
 
+      uint t1 = GetTickCount();
       bool ok = (dir > 0) ? trade.Buy(lots, g_sym, price, sl, tp, "XAUUSD SmartBot")
                           : trade.Sell(lots, g_sym, price, sl, tp, "XAUUSD SmartBot");
+      uint ms = GetTickCount() - t1;
       uint rc = trade.ResultRetcode();
       if(ok && (rc == TRADE_RETCODE_DONE || rc == TRADE_RETCODE_PLACED || rc == TRADE_RETCODE_DONE_PARTIAL))
       {
-         PrintFormat(">>> OPENED %s %.2f %s @ %.2f  SL=%.2f  TP=%.2f",
-                     dir > 0 ? "BUY" : "SELL", lots, g_sym, trade.ResultPrice(), sl, tp);
+         double fill = trade.ResultPrice();
+         if(fill <= 0.0) fill = price;
+         double slip = (dir > 0) ? (fill - price) : (price - fill);   // positive = worse than requested
+         int    sprd = (int)SymbolInfoInteger(g_sym, SYMBOL_SPREAD);
+         PrintFormat(">>> OPENED %s %.2f %s @ %.2f  SL=%.2f  TP=%.2f", dir > 0 ? "BUY" : "SELL", lots, g_sym, fill, sl, tp);
+         PrintFormat("    ORDER DETAIL: requested=%.2f fill=%.2f slippage=%.2f spread=%d pts SLdist=%.2f (%.2f ATR) TPdist=%.2f (%.2f ATR) swingRef=%.2f atr=%.2f retcode=%u exec=%u ms attempt=%d",
+                     price, fill, slip, sprd, slDist, slDist / atr, tpDist, tpDist / atr, swingRef, atr, rc, ms, attempt);
+         TradeCsv("OPEN", trade.ResultDeal(), dir > 0 ? "BUY" : "SELL", lots, fill, sl, tp, atr, "signal",
+                  0, 0, 0, 0,
+                  StringFormat("req=%.2f slip=%.2f spread=%d swingRef=%.2f exec_ms=%u", price, slip, sprd, swingRef, ms));
+         g_nextRisk = 0;
          return true;
       }
       PrintFormat("Order failed (attempt %d): %u %s", attempt, rc, trade.ResultRetcodeDescription());
+      TradeCsv("ORDER_FAIL", 0, dir > 0 ? "BUY" : "SELL", lots, price, sl, tp, atr, "retcode " + IntegerToString((int)rc),
+               0, 0, 0, 0, trade.ResultRetcodeDescription());
       if(rc != TRADE_RETCODE_REQUOTE && rc != TRADE_RETCODE_PRICE_CHANGED &&
          rc != TRADE_RETCODE_PRICE_OFF && rc != TRADE_RETCODE_TIMEOUT &&
          rc != TRADE_RETCODE_CONNECTION)
@@ -449,10 +747,19 @@ bool OpenTrade(const int dir, const double atr)
 //+------------------------------------------------------------------+
 void ManagePositions()
 {
-   if(CountMine() == 0) return;
+   if(CountMine() == 0) { g_atrWarned = false; return; }
 
    double atr;
-   if(!GetVal(hATR, 0, 1, atr) || atr <= 0.0) return;
+   if(!GetVal(hATR, 0, 1, atr) || atr <= 0.0)
+   {
+      if(!g_atrWarned)
+      {
+         g_atrWarned = true;
+         Print("ATR not ready: managing of the open position is postponed (its own SL/TP stay active at the broker)");
+      }
+      return;
+   }
+   g_atrWarned = false;
    MqlTick tk;
    if(!SymbolInfoTick(g_sym, tk)) return;
 
@@ -473,6 +780,7 @@ void ManagePositions()
       double open   = posi.PriceOpen();
       double sl     = posi.StopLoss();
       double tp     = posi.TakeProfit();
+      double prof   = posi.Profit();
 
       if(friday)
       {
@@ -490,7 +798,11 @@ void ManagePositions()
          if(cand > sl + step || sl == 0.0)
          {
             if(trade.PositionModify(ticket, cand, tp))
-               PrintFormat("BUY #%I64u SL moved to %.2f", ticket, cand);
+            {
+               PrintFormat("BUY #%I64u SL moved %.2f -> %.2f (atr %.2f, profit %.2f)", ticket, sl, cand, atr, prof);
+               TradeCsv("SL_MOVE", ticket, "BUY", posi.Volume(), tk.bid, cand, tp, atr, "trail/breakeven", prof, 0, 0, 0,
+                        StringFormat("old_sl=%.2f", sl));
+            }
          }
       }
       else
@@ -502,7 +814,11 @@ void ManagePositions()
          if(sl == 0.0 || cand < sl - step)
          {
             if(trade.PositionModify(ticket, cand, tp))
-               PrintFormat("SELL #%I64u SL moved to %.2f", ticket, cand);
+            {
+               PrintFormat("SELL #%I64u SL moved %.2f -> %.2f (atr %.2f, profit %.2f)", ticket, sl, cand, atr, prof);
+               TradeCsv("SL_MOVE", ticket, "SELL", posi.Volume(), tk.ask, cand, tp, atr, "trail/breakeven", prof, 0, 0, 0,
+                        StringFormat("old_sl=%.2f", sl));
+            }
          }
       }
    }
@@ -516,32 +832,36 @@ void CheckEntry()
    int    sig  = GetSignal(atr, info);
    string block = "";
 
+   RiskUpdate(true);   // fresh numbers from broker history
+
    if(!TradingAllowed(block))
    {
       // block already filled
    }
    else if(CountMine() > 0)
       block = "position already open";
+   else if(!g_histOK)
+      block = "history not available (fail-closed): " + g_histErr;
    else if(!InHours())
       block = "outside trading hours";
    else if((int)SymbolInfoInteger(g_sym, SYMBOL_SPREAD) > InpMaxSpreadPts)
       block = StringFormat("spread too high (%d)", (int)SymbolInfoInteger(g_sym, SYMBOL_SPREAD));
    else
    {
-      int trades, consec; double closedPL; datetime lastClose;
-      DayStats(trades, closedPL, lastClose, consec);
-      double startBal = AccountInfoDouble(ACCOUNT_BALANCE) - closedPL;
+      double startBal = AccountInfoDouble(ACCOUNT_BALANCE) - g_closedPL;
       double lossLim  = startBal * InpMaxDailyLossPct / 100.0;
-      if(trades >= InpMaxTradesPerDay)
-         block = StringFormat("max trades today (%d)", trades);
-      else if(closedPL + FloatingPL() <= -lossLim)
-         block = StringFormat("daily loss limit hit (%.2f)", closedPL);
-      else if(InpMaxDailyLossUSD > 0.0 && closedPL + FloatingPL() <= -InpMaxDailyLossUSD)
-         block = StringFormat("daily loss limit in money hit (%.2f)", closedPL);
-      else if(InpMaxConsecLosses > 0 && consec >= InpMaxConsecLosses && lastClose > 0 &&
-              TimeCurrent() - lastClose < InpLossPauseMin * 60)
-         block = StringFormat("pause after %d losses in a row", consec);
-      else if(lastClose > 0 && TimeCurrent() - lastClose < InpCooldownBars * PeriodSeconds(InpEntryTF))
+      if(g_trades >= InpMaxTradesPerDay)
+         block = StringFormat("max trades today (%d)", g_trades);
+      else if(g_dayLoss <= -lossLim)
+         block = StringFormat("daily loss limit (%% of balance) hit (%.2f)", g_dayLoss);
+      else if(InpMaxDailyLossUSD > 0.0 && g_dayLoss <= -InpMaxDailyLossUSD)
+         block = StringFormat("daily loss limit in money hit (%.2f)", g_dayLoss);
+      else if(g_hardDay == DayStart())
+         block = "hard loss limit was hit today";
+      else if(InpMaxConsecLosses > 0 && g_consec >= InpMaxConsecLosses && g_lastClose > 0 &&
+              TimeCurrent() - g_lastClose < InpLossPauseMin * 60)
+         block = StringFormat("pause after %d losses in a row", g_consec);
+      else if(g_lastClose > 0 && TimeCurrent() - g_lastClose < InpCooldownBars * PeriodSeconds(InpEntryTF))
          block = "cooldown after last trade";
    }
 
@@ -549,6 +869,46 @@ void CheckEntry()
    string b = (block == "") ? "" : (" | skip: " + block);
    string f = (g_filter == "") ? "" : (" | filtered: " + g_filter);
    PrintFormat("[%s] %s signal=%s%s%s", TimeToString(iTime(g_sym, InpEntryTF, 1)), info, s, f, b);
+
+   // --- detailed diagnostics (one line in the log + one CSV row) ---
+   double bid = SymbolInfoDouble(g_sym, SYMBOL_BID);
+   double ask = SymbolInfoDouble(g_sym, SYMBOL_ASK);
+   int    spr = (int)SymbolInfoInteger(g_sym, SYMBOL_SPREAD);
+   if(g_d.valid)
+   {
+      PrintFormat("DIAG M5: ema20=%.2f ema50=%.2f +DI=%.1f -DI=%.1f atr=%.2f avgATR=%.2f | M15: close=%.2f ema20=%.2f ema50=%.2f ema200=%.2f | trend: fastUp=%d fastDn=%d momUp=%d momDn=%d | pbBuy=%d pbSell=%d | room(buy/sell ATR)=%.2f/%.2f ext=%.2f ATR volOK=%d | failed: %s",
+                  g_d.fast, g_d.slow, g_d.pdi, g_d.mdi, g_d.atr, g_d.avgAtr, g_d.tc, g_d.tMid, g_d.tFast, g_d.tSlow,
+                  g_d.fastUp, g_d.fastDn, g_d.momUp, g_d.momDn, g_d.pbBuy, g_d.pbSell,
+                  g_d.roomBuyAtr, g_d.roomSellAtr, g_d.extAtr, g_d.volOK, g_d.fails == "" ? "-" : g_d.fails);
+   }
+   else
+      Print("DIAG: ", g_d.fails);
+   PrintFormat("RISK: trades today %d/%d | closed P/L %.2f | open P/L %.2f | day loss %.2f (soft -%.2f, hard -%.2f) | losing streak %d | history %s | balance %.2f equity %.2f",
+               g_trades, InpMaxTradesPerDay, g_closedPL, g_floating, g_dayLoss, InpMaxDailyLossUSD, InpHardLossUSD,
+               g_consec, g_histOK ? "OK" : "FAIL", AccountInfoDouble(ACCOUNT_BALANCE), AccountInfoDouble(ACCOUNT_EQUITY));
+
+   string csv = TimeToString(iTime(g_sym, InpEntryTF, 1), TIME_DATE | TIME_MINUTES) + "," +
+                TimeToString(TimeGMT(), TIME_DATE | TIME_SECONDS) + "," + Fm(bid) + "," + Fm(ask) + "," + IntegerToString(spr) + ",";
+   if(g_d.valid)
+      csv += Fm(g_d.o) + "," + Fm(g_d.h) + "," + Fm(g_d.l) + "," + Fm(g_d.c) + "," +
+             Fm(g_d.fast) + "," + Fm(g_d.slow) + "," + Fm(g_d.rsi, 1) + "," + Fm(g_d.adx, 1) + "," +
+             Fm(g_d.pdi, 1) + "," + Fm(g_d.mdi, 1) + "," + Fm(g_d.atr) + "," + Fm(g_d.avgAtr) + "," +
+             Fm(g_d.tc) + "," + Fm(g_d.tMid) + "," + Fm(g_d.tFast) + "," + Fm(g_d.tSlow) + "," +
+             Bs(g_d.fastUp) + "," + Bs(g_d.fastDn) + "," + Bs(g_d.momUp) + "," + Bs(g_d.momDn) + "," +
+             Bs(g_d.trendUp) + "," + Bs(g_d.trendDn) + "," + Bs(g_d.strong) + "," + Bs(g_d.calm) + "," +
+             Bs(g_d.pbBuy) + "," + Bs(g_d.pbSell) + "," + Bs(g_d.boBuy) + "," + Bs(g_d.boSell) + "," +
+             Fm(g_d.lowN) + "," + Fm(g_d.highN) + "," + Fm(g_d.roomBuyAtr) + "," + Fm(g_d.roomSellAtr) + "," +
+             Fm(g_d.extAtr) + "," + Bs(g_d.volOK) + ",";
+   else
+      csv += ",,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,";
+   StringReplace(g_d.fails, ",", ";");
+   string bl = block; StringReplace(bl, ",", ";");
+   csv += s + "," + g_d.fails + "," + bl + "," + IntegerToString(g_trades) + "," + Fm(g_closedPL) + "," +
+          Fm(g_floating) + "," + Fm(g_dayLoss) + "," + IntegerToString(g_consec) + "," + (g_histOK ? "1" : "0") + "," +
+          Fm(AccountInfoDouble(ACCOUNT_BALANCE)) + "," + Fm(AccountInfoDouble(ACCOUNT_EQUITY));
+   AppendFile(BARS_FILE,
+              "bar_server,time_utc,bid,ask,spread,o,h,l,c,m5_ema20,m5_ema50,rsi,adx,plus_di,minus_di,atr,avg_atr,m15_close,m15_ema20,m15_ema50,m15_ema200,fastUp,fastDn,momUp,momDn,trendUp,trendDn,strong,calm,pbBuy,pbSell,boBuy,boSell,lowN,highN,room_buy_atr,room_sell_atr,ext_atr,volOK,signal,failed,block,trades_today,closed_pl,open_pl,day_loss,consec_losses,history_ok,balance,equity",
+              csv);
 
    if(sig == 0 || block != "")
       return;
@@ -559,6 +919,7 @@ void CheckEntry()
 void Process()
 {
    if(g_sym == "") return;
+   RiskUpdate(false);
    ManagePositions();
    datetime bar = iTime(g_sym, InpEntryTF, 0);
    if(bar == 0 || bar == g_lastBar) return;
@@ -567,8 +928,52 @@ void Process()
 }
 
 //+------------------------------------------------------------------+
+string ReasonText(const long r)
+{
+   switch((int)r)
+   {
+      case DEAL_REASON_SL:      return "SL";
+      case DEAL_REASON_TP:      return "TP";
+      case DEAL_REASON_EXPERT:  return "EA (trail/friday/hard limit)";
+      case DEAL_REASON_CLIENT:
+      case DEAL_REASON_MOBILE:
+      case DEAL_REASON_WEB:     return "MANUAL";
+      case DEAL_REASON_SO:      return "STOP-OUT";
+   }
+   return "other(" + IntegerToString((int)r) + ")";
+}
+
+//+------------------------------------------------------------------+
+//| Log every closing deal of this bot with its reason and costs     |
+//+------------------------------------------------------------------+
+void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &request, const MqlTradeResult &result)
+{
+   if(trans.type != TRADE_TRANSACTION_DEAL_ADD || trans.deal == 0) return;
+   if(!HistoryDealSelect(trans.deal)) return;
+   if(HistoryDealGetString(trans.deal, DEAL_SYMBOL) != g_sym) return;
+   if((ulong)HistoryDealGetInteger(trans.deal, DEAL_MAGIC) != InpMagic) return;
+   g_nextRisk = 0;   // force a fresh risk update
+   if(HistoryDealGetInteger(trans.deal, DEAL_ENTRY) != DEAL_ENTRY_OUT) return;
+
+   double p  = HistoryDealGetDouble(trans.deal, DEAL_PROFIT);
+   double sw = HistoryDealGetDouble(trans.deal, DEAL_SWAP);
+   double cm = HistoryDealGetDouble(trans.deal, DEAL_COMMISSION);
+   double fe = HistoryDealGetDouble(trans.deal, DEAL_FEE);
+   double px = HistoryDealGetDouble(trans.deal, DEAL_PRICE);
+   double vo = HistoryDealGetDouble(trans.deal, DEAL_VOLUME);
+   long   dt = HistoryDealGetInteger(trans.deal, DEAL_TYPE);
+   string side = (dt == DEAL_TYPE_BUY) ? "SELL" : "BUY";   // closing deal is the opposite of the position
+   string why  = ReasonText(HistoryDealGetInteger(trans.deal, DEAL_REASON));
+   ulong  pid  = (ulong)HistoryDealGetInteger(trans.deal, DEAL_POSITION_ID);
+   PrintFormat("<<< CLOSED %s #%I64u %.2f @ %.2f reason=%s | profit %.2f swap %.2f commission %.2f fee %.2f = net %.2f",
+               side, pid, vo, px, why, p, sw, cm, fe, p + sw + cm + fe);
+   TradeCsv("CLOSE", pid, side, vo, px, 0, 0, 0, why, p, sw, cm, fe, "deal " + IntegerToString((long)trans.deal));
+}
+
+//+------------------------------------------------------------------+
 int OnInit()
 {
+   g_startTime = TimeCurrent();
    g_sym = ResolveSymbol();
    if(g_sym == "")
    {
@@ -579,6 +984,16 @@ int OnInit()
    {
       Print("ERROR: invalid inputs");
       return INIT_PARAMETERS_INCORRECT;
+   }
+
+   // demo-only guard: a blocked account never gets an EA that is running
+   string gw = "";
+   bool connected = (TerminalInfoInteger(TERMINAL_CONNECTED) && AccountInfoInteger(ACCOUNT_LOGIN) > 0);
+   if(connected && !AccountGuard(gw))
+   {
+      Print(gw);
+      Print("XAUUSD SmartBot ", EA_VERSION, " will NOT start on this account. To allow real money you must change the code on purpose (InpDemoOnly=false and InpRealConfirm).");
+      return INIT_FAILED;
    }
 
    trade.SetExpertMagicNumber(InpMagic);
@@ -604,12 +1019,53 @@ int OnInit()
 
    // wait for the next new bar before the first entry (no late entries after restart)
    g_lastBar = iTime(g_sym, InpEntryTF, 0);
+   g_histOK  = false;   // fail-closed until the first successful history read
    EventSetTimer(5);
 
-   PrintFormat("XAUUSD SmartBot started | account %I64d @ %s | %s | symbol %s | lot %.2f | magic %I64u",
-               AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_SERVER),
-               AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_DEMO ? "DEMO" : "REAL",
-               g_sym, NormLots(InpLots), InpMagic);
+   long   mode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
+   string mt   = (mode == ACCOUNT_TRADE_MODE_DEMO) ? "DEMO" : ((mode == ACCOUNT_TRADE_MODE_REAL) ? "REAL" : "CONTEST");
+   PrintFormat("XAUUSD SmartBot %s (build 2.20) started | account %I64d @ %s | %s | currency %s | symbol %s | lot %.2f | magic %I64u",
+               EA_VERSION, AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_SERVER), mt,
+               AccountInfoString(ACCOUNT_CURRENCY), g_sym, NormLots(InpLots), InpMagic);
+   PrintFormat("GUARD: InpDemoOnly=%s, real confirm key %s | limits: soft -%.2f, hard -%.2f, %.1f%%, max trades %d, loss streak %d -> pause %d min",
+               InpDemoOnly ? "true" : "false", (InpRealConfirm == REAL_KEY) ? "SET" : "not set",
+               InpMaxDailyLossUSD, InpHardLossUSD, InpMaxDailyLossPct, InpMaxTradesPerDay, InpMaxConsecLosses, InpLossPauseMin);
+   PrintFormat("INPUTS: TF %s/%s EMA %d/%d/%d fastTrend=%s momADX=%.0f RSI buy %.0f-%.0f sell %.0f-%.0f minADX=%.0f room=%.1f ext=%.1f volRatio=%.1f SL %.1f-%.1f TP %.1f RR %.1f BE %.1f trail %.1f spread<=%d hours %d-%d fridayClose=%s@%d cooldown %d bars",
+               EnumToString(InpEntryTF), EnumToString(InpTrendTF), InpFastEMA, InpSlowEMA, InpTrendEMA,
+               InpFastTrend ? "true" : "false", InpMomADX, InpRSIBuyMin, InpRSIBuyMax, InpRSISellMin, InpRSISellMax,
+               InpMinADX, InpMinRoomATR, InpMaxExtATR, InpMaxATRRatio, InpSL_MinATR, InpSL_ATR, InpTP_ATR, InpMinRR,
+               InpBE_ATR, InpTrail_ATR, InpMaxSpreadPts, InpStartHour, InpEndHour, InpFridayClose ? "true" : "false",
+               InpFridayCloseHour, InpCooldownBars);
+   PrintFormat("TIME: server %s, UTC %s, offset %d h | symbol digits %d, stops level %d, spread %d pts",
+               TimeToString(TimeCurrent(), TIME_DATE | TIME_SECONDS), TimeToString(TimeGMT(), TIME_DATE | TIME_SECONDS),
+               (int)((TimeTradeServer() - TimeGMT()) / 3600), (int)SymbolInfoInteger(g_sym, SYMBOL_DIGITS),
+               (int)SymbolInfoInteger(g_sym, SYMBOL_TRADE_STOPS_LEVEL), (int)SymbolInfoInteger(g_sym, SYMBOL_SPREAD));
+   if(AccountInfoString(ACCOUNT_CURRENCY) != "USD")
+      Print("NOTE: account currency is not USD. Money limits are in ", AccountInfoString(ACCOUNT_CURRENCY), " (no conversion).");
+   if(InpHardLossUSD > 0.0 && InpMaxDailyLossUSD > 0.0 && InpHardLossUSD <= InpMaxDailyLossUSD)
+      Print("WARNING: hard loss limit should be larger than the soft limit.");
+
+   // positions found after a restart
+   int found = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      if(!posi.SelectByIndex(i)) continue;
+      if(posi.Symbol() != g_sym || (ulong)posi.Magic() != InpMagic) continue;
+      found++;
+      PrintFormat("FOUND open position #%I64u %s %.2f @ %.2f SL=%.2f TP=%.2f profit %.2f - managed again (breakeven/trailing continue, no new trade)",
+                  posi.Ticket(), posi.PositionType() == POSITION_TYPE_BUY ? "BUY" : "SELL", posi.Volume(),
+                  posi.PriceOpen(), posi.StopLoss(), posi.TakeProfit(), posi.Profit());
+      if(posi.StopLoss() == 0.0 || posi.TakeProfit() == 0.0)
+         PrintFormat("WARNING: position #%I64u has no SL or no TP. The bot does NOT add one by itself; check it by hand.", posi.Ticket());
+   }
+   PrintFormat("Open positions of this bot: %d", found);
+
+   RiskUpdate(true);
+   if(g_histOK)
+      PrintFormat("History check at start: OK (trades today %d, closed P/L %.2f)", g_trades, g_closedPL);
+   else
+      Print("History check at start: not ready yet, new entries stay blocked and it is retried every 5 s");
+
    string why = "";
    if(!TradingAllowed(why))
       Print("WARNING: trading not possible yet: ", why);
