@@ -12,13 +12,13 @@
 //+------------------------------------------------------------------+
 #property copyright "AndamAziz"
 #property link      "https://github.com/AndamAziz/xauusd"
-#property version   "2.21"
+#property version   "2.22"
 #property description "XAUUSD Smart Bot - automatic BUY/SELL on gold, fixed lot."
 
 #include <Trade\Trade.mqh>
 #include <Trade\PositionInfo.mqh>
 
-#define EA_VERSION   "v2.2.1"
+#define EA_VERSION   "v2.2.2"
 #define REAL_KEY     "I_ACCEPT_REAL_RISK"
 #define BARS_FILE    "XAUUSD_SmartBot_v22_bars.csv"
 #define TRADES_FILE  "XAUUSD_SmartBot_v22_trades.csv"
@@ -69,6 +69,7 @@ input double          InpMinRR           = 1.3;        // Take profit is at leas
 input double          InpBE_ATR          = 0.7;        // Move SL to breakeven after N x ATR profit
 input double          InpTrail_ATR       = 0.7;        // Trailing distance = N x ATR
 input double          InpTrailStepATR    = 0.1;        // Move the trailing stop only in steps of N x ATR
+input int             InpMinModifySec    = 10;         // Min seconds between two SL changes of the same position (0 = off)
 input int             InpMaxSpreadPts    = 60;         // Max spread (points)
 input int             InpMaxTradesPerDay = 15;         // Max new trades per day
 input double          InpMaxDailyLossPct = 3.0;        // Stop trading for the day after this % loss
@@ -115,6 +116,8 @@ datetime      g_lastClose  = 0;
 int           g_consec     = 0;
 datetime      g_hardDay    = 0;        // day on which the hard limit was already acted on
 bool          g_atrWarned  = false;
+ulong         g_lastModTicket = 0;
+datetime      g_lastModTime   = 0;
 
 // per-bar diagnostics
 struct DiagT
@@ -753,6 +756,26 @@ bool OpenTrade(const int dir, const double atr)
 }
 
 //+------------------------------------------------------------------+
+//| Change SL only if the position still exists. A position that was |
+//| just closed by TP/SL is NOT an error (no noise in the log).      |
+//+------------------------------------------------------------------+
+bool SafeModify(const ulong ticket, const double sl, const double tp)
+{
+   if(!PositionSelectByTicket(ticket))
+      return false;   // closed a moment ago (TP/SL hit)
+   if(trade.PositionModify(ticket, sl, tp))
+   {
+      g_lastModTicket = ticket;
+      g_lastModTime   = TimeCurrent();
+      return true;
+   }
+   uint rc = trade.ResultRetcode();
+   if(rc != TRADE_RETCODE_POSITION_CLOSED && rc != TRADE_RETCODE_NO_CHANGES)
+      PrintFormat("SL change of #%I64u failed: %u %s", ticket, rc, trade.ResultRetcodeDescription());
+   return false;
+}
+
+//+------------------------------------------------------------------+
 //| Breakeven, trailing stop, Friday close                           |
 //+------------------------------------------------------------------+
 void ManagePositions()
@@ -807,7 +830,8 @@ void ManagePositions()
          cand = NormalizeDouble(cand, digits);
          if(cand > sl + step || sl == 0.0)
          {
-            if(trade.PositionModify(ticket, cand, tp))
+            if(InpMinModifySec > 0 && ticket == g_lastModTicket && TimeCurrent() - g_lastModTime < InpMinModifySec) continue;
+            if(SafeModify(ticket, cand, tp))
             {
                PrintFormat("BUY #%I64u SL moved %.2f -> %.2f (atr %.2f, profit %.2f)", ticket, sl, cand, atr, prof);
                TradeCsv("SL_MOVE", ticket, "BUY", posi.Volume(), tk.bid, cand, tp, atr, "trail/breakeven", prof, 0, 0, 0,
@@ -823,7 +847,8 @@ void ManagePositions()
          cand = NormalizeDouble(cand, digits);
          if(sl == 0.0 || cand < sl - step)
          {
-            if(trade.PositionModify(ticket, cand, tp))
+            if(InpMinModifySec > 0 && ticket == g_lastModTicket && TimeCurrent() - g_lastModTime < InpMinModifySec) continue;
+            if(SafeModify(ticket, cand, tp))
             {
                PrintFormat("SELL #%I64u SL moved %.2f -> %.2f (atr %.2f, profit %.2f)", ticket, sl, cand, atr, prof);
                TradeCsv("SL_MOVE", ticket, "SELL", posi.Volume(), tk.ask, cand, tp, atr, "trail/breakeven", prof, 0, 0, 0,
@@ -1034,7 +1059,7 @@ int OnInit()
 
    long   mode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
    string mt   = (mode == ACCOUNT_TRADE_MODE_DEMO) ? "DEMO" : ((mode == ACCOUNT_TRADE_MODE_REAL) ? "REAL" : "CONTEST");
-   PrintFormat("XAUUSD SmartBot %s (build 2.21) started | account %I64d @ %s | %s | currency %s | symbol %s | lot %.2f | magic %I64u",
+   PrintFormat("XAUUSD SmartBot %s (build 2.22) started | account %I64d @ %s | %s | currency %s | symbol %s | lot %.2f | magic %I64u",
                EA_VERSION, AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_SERVER), mt,
                AccountInfoString(ACCOUNT_CURRENCY), g_sym, NormLots(InpLots), InpMagic);
    PrintFormat("GUARD: InpDemoOnly=%s, real confirm key %s | limits: soft -%.2f, hard -%.2f, %.1f%%, max trades %d, loss streak %d -> pause %d min",

@@ -51,3 +51,4 @@ xauusd start
 - History is read from the broker on every check. If it cannot be read, new entries are blocked (fail-closed) and the reason/time is logged.
 - Restart with an open position: the position is found again, logged, and managed (breakeven/trailing); no new trade.
 - Diagnostics: one DIAG + RISK line per M5 bar, order/close details with reason, and CSV files in `MQL5/Files`: `XAUUSD_SmartBot_v22_bars.csv`, `XAUUSD_SmartBot_v22_trades.csv`.
+- v2.2.2: SL changes check that the position still exists (no false error when TP/SL closes it at the same moment) and are at least 10 s apart per position (`InpMinModifySec`, kinder to a real broker).
