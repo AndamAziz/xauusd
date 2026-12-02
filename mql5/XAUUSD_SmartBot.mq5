@@ -11,7 +11,7 @@
 //+------------------------------------------------------------------+
 #property copyright "AndamAziz"
 #property link      "https://github.com/AndamAziz/xauusd"
-#property version   "2.00"
+#property version   "2.10"
 #property description "XAUUSD Smart Bot - automatic BUY/SELL on gold, fixed lot."
 
 #include <Trade\Trade.mqh>
@@ -32,7 +32,9 @@ input ENUM_TIMEFRAMES InpEntryTF         = PERIOD_M5;  // Entry timeframe (scalp
 input ENUM_TIMEFRAMES InpTrendTF         = PERIOD_M15; // Trend timeframe
 input int             InpFastEMA         = 20;         // Entry fast EMA
 input int             InpSlowEMA         = 50;         // Entry slow EMA / trend fast EMA
-input int             InpTrendEMA        = 200;        // Trend slow EMA
+input int             InpTrendEMA        = 200;        // Trend slow EMA (used when InpFastTrend = false)
+input bool            InpFastTrend       = true;       // Fast trend: M15 EMA20 vs EMA50 (catches reversals early)
+input double          InpMomADX          = 30.0;       // Strong momentum: ADX above this = trade the momentum direction even if M15 trend is late
 input int             InpRSIPeriod       = 14;         // RSI period
 input double          InpRSIBuyMin       = 42.0;       // RSI min for BUY
 input double          InpRSIBuyMax       = 70.0;       // RSI max for BUY (above = overbought, do not chase)
@@ -45,7 +47,7 @@ input bool            InpUseBreakout     = false;      // Also trade momentum br
 input int             InpBreakoutBars    = 6;          // Breakout of last N bars
 input double          InpMaxCandleATR    = 2.5;        // Skip if signal candle > N x ATR (news spike)
 input int             InpRoomBars        = 48;         // Look-back bars for the recent high/low
-input double          InpMinRoomATR      = 1.0;        // Need N x ATR of free room to the recent low (SELL) / high (BUY)
+input double          InpMinRoomATR      = 0.8;        // Need N x ATR of free room to the recent low (SELL) / high (BUY)
 input double          InpMaxExtATR       = 1.5;        // Skip if price is > N x ATR away from EMA20 (overextended)
 input double          InpMaxATRRatio     = 1.8;        // Skip if ATR > N x its 50-bar average (news / panic)
 
@@ -82,6 +84,7 @@ string        g_sym      = "";
 int           hFast      = INVALID_HANDLE;
 int           hSlow      = INVALID_HANDLE;
 int           hTrendFast = INVALID_HANDLE;
+int           hTrendMid  = INVALID_HANDLE;
 int           hTrendSlow = INVALID_HANDLE;
 int           hRSI       = INVALID_HANDLE;
 int           hADX       = INVALID_HANDLE;
@@ -251,10 +254,11 @@ bool TradingAllowed(string &why)
 //+------------------------------------------------------------------+
 int GetSignal(double &atr, string &info)
 {
-   double fast, slow, tFast, tSlow, rsi, adx, pdi, mdi;
+   double fast, slow, tFast, tSlow, tMid, rsi, adx, pdi, mdi;
    atr = 0.0;
    if(!GetVal(hFast, 0, 1, fast) || !GetVal(hSlow, 0, 1, slow) ||
       !GetVal(hTrendFast, 0, 1, tFast) || !GetVal(hTrendSlow, 0, 1, tSlow) ||
+      !GetVal(hTrendMid, 0, 1, tMid) ||
       !GetVal(hRSI, 0, 1, rsi) || !GetVal(hADX, 0, 1, adx) ||
       !GetVal(hADX, 1, 1, pdi) || !GetVal(hADX, 2, 1, mdi) ||
       !GetVal(hATR, 0, 1, atr))
@@ -274,8 +278,26 @@ int GetSignal(double &atr, string &info)
       return 0;
    }
 
-   bool trendUp = (tFast > tSlow);
-   bool trendDn = (tFast < tSlow);
+   bool trendUp, trendDn;
+   if(InpFastTrend)
+   {
+      bool fastUp = (tMid > tFast) && (tc > tFast);
+      bool fastDn = (tMid < tFast) && (tc < tFast);
+      bool momUp  = (adx >= InpMomADX) && pdi > mdi && fast > slow && tc > tMid;
+      bool momDn  = (adx >= InpMomADX) && mdi > pdi && fast < slow && tc < tMid;
+      trendUp = fastUp || momUp;
+      trendDn = fastDn || momDn;
+   }
+   else
+   {
+      trendUp = (tFast > tSlow);
+      trendDn = (tFast < tSlow);
+   }
+   if(trendUp && trendDn)   // conflicting signals = no clear trend
+   {
+      trendUp = false;
+      trendDn = false;
+   }
    bool strong  = (adx >= InpMinADX);
    bool calm    = ((h - l) <= InpMaxCandleATR * atr);
 
@@ -303,8 +325,9 @@ int GetSignal(double &atr, string &info)
    bool volOK = (atr <= InpMaxATRRatio * avgAtr);
 
    // pullback to EMA20 in trend direction
-   bool pbBuy  = l <= fast && c > fast && c > o;
-   bool pbSell = h >= fast && c < fast && c < o;
+   double nearZone = 0.25 * atr;   // "touch" of EMA20 may stop a little short
+   bool pbBuy  = l <= fast + nearZone && c > fast && c > o;
+   bool pbSell = h >= fast - nearZone && c < fast && c < o;
 
    // momentum breakout of the last N bars
    bool boBuy = false, boSell = false;
@@ -567,11 +590,12 @@ int OnInit()
    hSlow      = iMA(g_sym, InpEntryTF, InpSlowEMA,  0, MODE_EMA, PRICE_CLOSE);
    hTrendFast = iMA(g_sym, InpTrendTF, InpSlowEMA,  0, MODE_EMA, PRICE_CLOSE);
    hTrendSlow = iMA(g_sym, InpTrendTF, InpTrendEMA, 0, MODE_EMA, PRICE_CLOSE);
+   hTrendMid  = iMA(g_sym, InpTrendTF, InpFastEMA,  0, MODE_EMA, PRICE_CLOSE);
    hRSI       = iRSI(g_sym, InpEntryTF, InpRSIPeriod, PRICE_CLOSE);
    hADX       = iADX(g_sym, InpEntryTF, InpADXPeriod);
    hATR       = iATR(g_sym, InpEntryTF, InpATRPeriod);
    if(hFast == INVALID_HANDLE || hSlow == INVALID_HANDLE || hTrendFast == INVALID_HANDLE ||
-      hTrendSlow == INVALID_HANDLE || hRSI == INVALID_HANDLE || hADX == INVALID_HANDLE ||
+      hTrendSlow == INVALID_HANDLE || hTrendMid == INVALID_HANDLE || hRSI == INVALID_HANDLE || hADX == INVALID_HANDLE ||
       hATR == INVALID_HANDLE)
    {
       Print("ERROR: failed to create indicators, error ", GetLastError());
@@ -600,6 +624,7 @@ void OnDeinit(const int reason)
    if(hSlow      != INVALID_HANDLE) IndicatorRelease(hSlow);
    if(hTrendFast != INVALID_HANDLE) IndicatorRelease(hTrendFast);
    if(hTrendSlow != INVALID_HANDLE) IndicatorRelease(hTrendSlow);
+   if(hTrendMid  != INVALID_HANDLE) IndicatorRelease(hTrendMid);
    if(hRSI       != INVALID_HANDLE) IndicatorRelease(hRSI);
    if(hADX       != INVALID_HANDLE) IndicatorRelease(hADX);
    if(hATR       != INVALID_HANDLE) IndicatorRelease(hATR);
