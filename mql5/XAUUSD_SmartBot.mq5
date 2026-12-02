@@ -12,13 +12,13 @@
 //+------------------------------------------------------------------+
 #property copyright "AndamAziz"
 #property link      "https://github.com/AndamAziz/xauusd"
-#property version   "2.20"
+#property version   "2.21"
 #property description "XAUUSD Smart Bot - automatic BUY/SELL on gold, fixed lot."
 
 #include <Trade\Trade.mqh>
 #include <Trade\PositionInfo.mqh>
 
-#define EA_VERSION   "v2.2"
+#define EA_VERSION   "v2.2.1"
 #define REAL_KEY     "I_ACCEPT_REAL_RISK"
 #define BARS_FILE    "XAUUSD_SmartBot_v22_bars.csv"
 #define TRADES_FILE  "XAUUSD_SmartBot_v22_trades.csv"
@@ -724,9 +724,19 @@ bool OpenTrade(const int dir, const double atr)
          PrintFormat(">>> OPENED %s %.2f %s @ %.2f  SL=%.2f  TP=%.2f", dir > 0 ? "BUY" : "SELL", lots, g_sym, fill, sl, tp);
          PrintFormat("    ORDER DETAIL: requested=%.2f fill=%.2f slippage=%.2f spread=%d pts SLdist=%.2f (%.2f ATR) TPdist=%.2f (%.2f ATR) swingRef=%.2f atr=%.2f retcode=%u exec=%u ms attempt=%d",
                      price, fill, slip, sprd, slDist, slDist / atr, tpDist, tpDist / atr, swingRef, atr, rc, ms, attempt);
-         TradeCsv("OPEN", trade.ResultDeal(), dir > 0 ? "BUY" : "SELL", lots, fill, sl, tp, atr, "signal",
+         // log the POSITION ticket (same number as in SL_MOVE and CLOSE rows)
+         ulong posTicket = trade.ResultOrder();
+         for(int pi = PositionsTotal() - 1; pi >= 0; pi--)
+         {
+            if(!posi.SelectByIndex(pi)) continue;
+            if(posi.Symbol() == g_sym && (ulong)posi.Magic() == InpMagic) { posTicket = posi.Ticket(); break; }
+         }
+         if(ms > 2000)
+            PrintFormat("WARNING: SLOW ORDER EXECUTION: %u ms (normal is about 100 ms). Check VPS network/load.", ms);
+         TradeCsv("OPEN", posTicket, dir > 0 ? "BUY" : "SELL", lots, fill, sl, tp, atr, "signal",
                   0, 0, 0, 0,
-                  StringFormat("req=%.2f slip=%.2f spread=%d swingRef=%.2f exec_ms=%u", price, slip, sprd, swingRef, ms));
+                  StringFormat("req=%.2f slip=%.2f spread=%d swingRef=%.2f exec_ms=%u%s deal=%I64u", price, slip, sprd, swingRef, ms,
+                               ms > 2000 ? " SLOW" : "", trade.ResultDeal()));
          g_nextRisk = 0;
          return true;
       }
@@ -1024,7 +1034,7 @@ int OnInit()
 
    long   mode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
    string mt   = (mode == ACCOUNT_TRADE_MODE_DEMO) ? "DEMO" : ((mode == ACCOUNT_TRADE_MODE_REAL) ? "REAL" : "CONTEST");
-   PrintFormat("XAUUSD SmartBot %s (build 2.20) started | account %I64d @ %s | %s | currency %s | symbol %s | lot %.2f | magic %I64u",
+   PrintFormat("XAUUSD SmartBot %s (build 2.21) started | account %I64d @ %s | %s | currency %s | symbol %s | lot %.2f | magic %I64u",
                EA_VERSION, AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_SERVER), mt,
                AccountInfoString(ACCOUNT_CURRENCY), g_sym, NormLots(InpLots), InpMagic);
    PrintFormat("GUARD: InpDemoOnly=%s, real confirm key %s | limits: soft -%.2f, hard -%.2f, %.1f%%, max trades %d, loss streak %d -> pause %d min",
