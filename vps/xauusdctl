@@ -35,9 +35,20 @@ case "${1:-help}" in
     echo; echo "=== terminal (login / connection) ==="; mt5log "$MT5DIR/logs" 15
     echo; echo "=== bot (signals / trades) ==="; mt5log "$(logdir)" 40;;
   live)
-    f=$(ls -t "$(logdir)"/[0-9]*.log 2>/dev/null | head -1)
-    [ -n "$f" ] || { echo "No bot log yet"; exit 1; }
-    tail -f "$f" | iconv -f UTF-16LE -t UTF-8 | tr -d '\r';;
+    echo "Live view (checks every 5 seconds). Ctrl+C to close."
+    f=""; n=0
+    while true; do
+      nf=$(ls -t "$(logdir)"/[0-9]*.log 2>/dev/null | head -1)
+      [ -n "$nf" ] || { sleep 5; continue; }
+      out=$(iconv -f UTF-16LE -t UTF-8 "$nf" 2>/dev/null | tr -d '\r')
+      c=$(printf '%s\n' "$out" | wc -l)
+      if [ "$nf" != "$f" ] || [ "$c" -lt "$n" ]; then
+        printf '%s\n' "$out" | tail -n 12; f="$nf"
+      else
+        printf '%s\n' "$out" | tail -n +$((n+1))
+      fi
+      n=$c; sleep 5
+    done;;
   update)
     runuser -u "$BOT_USER" -- git -C "$BASE/repo" pull --ff-only && chmod +x "$BASE"/repo/vps/*.sh "$BASE/repo/vps/xauusdctl"
     systemctl restart xauusd; sleep 3; tail -n 8 "$BASE/logs/run.log";;
