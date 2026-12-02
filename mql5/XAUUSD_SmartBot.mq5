@@ -57,8 +57,8 @@ input int             InpCooldownBars    = 2;          // Bars to wait after a t
 
 //--- Time
 input group "Trading hours (broker server time)"
-input int             InpStartHour       = 8;          // Start hour
-input int             InpEndHour         = 22;         // End hour
+input int             InpStartHour       = 1;          // Start hour
+input int             InpEndHour         = 23;         // End hour
 input bool            InpFridayClose     = true;       // Close positions before the weekend
 input int             InpFridayCloseHour = 21;         // Friday close hour
 
