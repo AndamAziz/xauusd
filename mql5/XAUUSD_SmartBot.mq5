@@ -1,16 +1,17 @@
 //+------------------------------------------------------------------+
 //|                                              XAUUSD_SmartBot.mq5 |
 //|  Gold (XAUUSD) trend-following Expert Advisor for MetaTrader 5   |
-//|  - H1 trend filter (EMA50 / EMA200)                              |
-//|  - M15 pullback entry (EMA20 / EMA50 + RSI + ADX)                |
-//|  - ATR stop loss / take profit, breakeven, trailing stop         |
-//|  - Spread, hours, daily-loss, max-trades, cooldown filters       |
+//|  v2: smarter entries (no chasing), swing stop loss, loss guards  |
+//|  - M15 trend filter (EMA50 / EMA200), M5 pullback entry          |
+//|  - Anti-chase: needs room to move, not extended, calm volatility |
+//|  - Swing-based stop loss, ATR take profit, breakeven, trailing   |
+//|  - Spread, hours, daily-loss ($ and %), loss-streak pause        |
 //|  - Fixed lot (default 0.01), one position at a time              |
 //|  - Works on DEMO and REAL accounts (InpDemoOnly = false)         |
 //+------------------------------------------------------------------+
 #property copyright "AndamAziz"
 #property link      "https://github.com/AndamAziz/xauusd"
-#property version   "1.00"
+#property version   "2.00"
 #property description "XAUUSD Smart Bot - automatic BUY/SELL on gold, fixed lot."
 
 #include <Trade\Trade.mqh>
@@ -33,26 +34,38 @@ input int             InpFastEMA         = 20;         // Entry fast EMA
 input int             InpSlowEMA         = 50;         // Entry slow EMA / trend fast EMA
 input int             InpTrendEMA        = 200;        // Trend slow EMA
 input int             InpRSIPeriod       = 14;         // RSI period
-input double          InpRSIBuyMin       = 40.0;       // RSI min for BUY
-input double          InpRSIBuyMax       = 78.0;       // RSI max for BUY
-input double          InpRSISellMin      = 22.0;       // RSI min for SELL
-input double          InpRSISellMax      = 60.0;       // RSI max for SELL
+input double          InpRSIBuyMin       = 42.0;       // RSI min for BUY
+input double          InpRSIBuyMax       = 70.0;       // RSI max for BUY (above = overbought, do not chase)
+input double          InpRSISellMin      = 30.0;       // RSI min for SELL (below = oversold, do not chase)
+input double          InpRSISellMax      = 58.0;       // RSI max for SELL
 input int             InpADXPeriod       = 14;         // ADX period
 input double          InpMinADX          = 18.0;       // Minimum ADX (trend strength)
 input int             InpATRPeriod       = 14;         // ATR period
-input bool            InpUseBreakout     = true;       // Also trade momentum breakouts
+input bool            InpUseBreakout     = false;      // Also trade momentum breakouts (OFF: they chase the extreme)
 input int             InpBreakoutBars    = 6;          // Breakout of last N bars
 input double          InpMaxCandleATR    = 2.5;        // Skip if signal candle > N x ATR (news spike)
+input int             InpRoomBars        = 48;         // Look-back bars for the recent high/low
+input double          InpMinRoomATR      = 1.0;        // Need N x ATR of free room to the recent low (SELL) / high (BUY)
+input double          InpMaxExtATR       = 1.5;        // Skip if price is > N x ATR away from EMA20 (overextended)
+input double          InpMaxATRRatio     = 1.8;        // Skip if ATR > N x its 50-bar average (news / panic)
 
 //--- Risk
 input group "Risk management"
-input double          InpSL_ATR          = 1.0;        // Stop loss = N x ATR
-input double          InpTP_ATR          = 1.3;        // Take profit = N x ATR
-input double          InpBE_ATR          = 0.6;        // Move SL to breakeven after N x ATR profit
-input double          InpTrail_ATR       = 0.6;        // Trailing distance = N x ATR
+input bool            InpUseSwingSL      = true;       // Stop loss behind the recent swing high/low
+input int             InpSwingBars       = 5;          // Swing look-back bars
+input double          InpSL_MinATR       = 0.8;        // Stop loss minimum = N x ATR
+input double          InpSL_ATR          = 1.3;        // Stop loss maximum = N x ATR (fixed SL if swing SL is off)
+input double          InpTP_ATR          = 1.4;        // Take profit = N x ATR
+input double          InpMinRR           = 1.3;        // Take profit is at least N x the stop distance
+input double          InpBE_ATR          = 0.7;        // Move SL to breakeven after N x ATR profit
+input double          InpTrail_ATR       = 0.7;        // Trailing distance = N x ATR
+input double          InpTrailStepATR    = 0.1;        // Move the trailing stop only in steps of N x ATR
 input int             InpMaxSpreadPts    = 60;         // Max spread (points)
 input int             InpMaxTradesPerDay = 15;         // Max new trades per day
 input double          InpMaxDailyLossPct = 3.0;        // Stop trading for the day after this % loss
+input double          InpMaxDailyLossUSD = 25.0;       // Stop trading for the day after this much loss in account currency (0 = off)
+input int             InpMaxConsecLosses = 2;          // Pause after N losing trades in a row (0 = off)
+input int             InpLossPauseMin    = 45;         // Pause length in minutes
 input int             InpCooldownBars    = 2;          // Bars to wait after a trade closes
 
 //--- Time
@@ -74,6 +87,7 @@ int           hRSI       = INVALID_HANDLE;
 int           hADX       = INVALID_HANDLE;
 int           hATR       = INVALID_HANDLE;
 datetime      g_lastBar  = 0;
+string        g_filter   = "";   // why a trend signal was filtered out (for the log)
 
 //+------------------------------------------------------------------+
 //| Find the gold symbol (handles broker suffixes like XAUUSD+, .r)  |
@@ -158,8 +172,9 @@ datetime DayStart()
 //+------------------------------------------------------------------+
 //| Today's trades count, closed P/L and last close time             |
 //+------------------------------------------------------------------+
-void DayStats(int &tradesToday, double &closedPL, datetime &lastClose)
+void DayStats(int &tradesToday, double &closedPL, datetime &lastClose, int &consecLoss)
 {
+   consecLoss  = 0;
    tradesToday = 0;
    closedPL    = 0.0;
    lastClose   = 0;
@@ -186,6 +201,8 @@ void DayStats(int &tradesToday, double &closedPL, datetime &lastClose)
       {
          if(tm > lastClose) lastClose = tm;
          if(tm >= ds) closedPL += pl;
+         if(pl < 0.0)      consecLoss++;
+         else if(pl > 0.0) consecLoss = 0;
       }
    }
 }
@@ -262,6 +279,29 @@ int GetSignal(double &atr, string &info)
    bool strong  = (adx >= InpMinADX);
    bool calm    = ((h - l) <= InpMaxCandleATR * atr);
 
+   // --- anti-chase filters ---
+   bool notExt = (MathAbs(c - fast) <= InpMaxExtATR * atr);
+
+   double lowN = 0.0, highN = 0.0;
+   int    iLN  = iLowest(g_sym,  InpEntryTF, MODE_LOW,  InpRoomBars, 1);
+   int    iHN  = iHighest(g_sym, InpEntryTF, MODE_HIGH, InpRoomBars, 1);
+   if(iLN >= 0) lowN  = iLow(g_sym,  InpEntryTF, iLN);
+   if(iHN >= 0) highN = iHigh(g_sym, InpEntryTF, iHN);
+   bool roomSell = (lowN  > 0.0 && (c - lowN)  >= InpMinRoomATR * atr);
+   bool roomBuy  = (highN > 0.0 && (highN - c) >= InpMinRoomATR * atr);
+
+   double avgAtr = atr;
+   double ab[];
+   int    got    = CopyBuffer(hATR, 0, 1, 50, ab);
+   if(got >= 20)
+   {
+      double sm = 0.0;
+      for(int k = 0; k < got; k++)
+         sm += ab[k];
+      avgAtr = sm / got;
+   }
+   bool volOK = (atr <= InpMaxATRRatio * avgAtr);
+
    // pullback to EMA20 in trend direction
    bool pbBuy  = l <= fast && c > fast && c > o;
    bool pbSell = h >= fast && c < fast && c < o;
@@ -279,11 +319,23 @@ int GetSignal(double &atr, string &info)
       }
    }
 
-   bool buy  = trendUp && strong && calm && pdi > mdi && fast > slow && (pbBuy || boBuy) &&
-               rsi >= InpRSIBuyMin && rsi <= InpRSIBuyMax;
+   bool buyBase  = trendUp && strong && calm && pdi > mdi && fast > slow && (pbBuy || boBuy) &&
+                   rsi >= InpRSIBuyMin && rsi <= InpRSIBuyMax;
 
-   bool sell = trendDn && strong && calm && mdi > pdi && fast < slow && (pbSell || boSell) &&
-               rsi >= InpRSISellMin && rsi <= InpRSISellMax;
+   bool sellBase = trendDn && strong && calm && mdi > pdi && fast < slow && (pbSell || boSell) &&
+                   rsi >= InpRSISellMin && rsi <= InpRSISellMax;
+
+   bool buy  = buyBase  && roomBuy  && notExt && volOK;
+   bool sell = sellBase && roomSell && notExt && volOK;
+
+   g_filter = "";
+   if((buyBase && !buy) || (sellBase && !sell))
+   {
+      bool noRoom = buyBase ? !roomBuy : !roomSell;
+      if(noRoom)       g_filter = "no room to move (price at recent extreme)";
+      else if(!notExt) g_filter = "price overextended from EMA20";
+      else if(!volOK)  g_filter = "volatility too high";
+   }
 
    string tr = trendUp ? "UP" : (trendDn ? "DOWN" : "FLAT");
    info = StringFormat("trend=%s adx=%.1f rsi=%.1f atr=%.2f", tr, adx, rsi, atr);
@@ -299,8 +351,30 @@ bool OpenTrade(const int dir, const double atr)
    double point   = SymbolInfoDouble(g_sym, SYMBOL_POINT);
    int    digits  = (int)SymbolInfoInteger(g_sym, SYMBOL_DIGITS);
    double minDist = (double)(SymbolInfoInteger(g_sym, SYMBOL_TRADE_STOPS_LEVEL) + 10) * point;
-   double slDist  = MathMax(atr * InpSL_ATR, minDist);
-   double tpDist  = MathMax(atr * InpTP_ATR, minDist);
+   double slDist  = atr * InpSL_ATR;
+   if(InpUseSwingSL)
+   {
+      double ref = 0.0;
+      if(dir > 0)
+      {
+         int iL = iLowest(g_sym, InpEntryTF, MODE_LOW, InpSwingBars, 1);
+         if(iL >= 0) ref = iLow(g_sym, InpEntryTF, iL);
+      }
+      else
+      {
+         int iH = iHighest(g_sym, InpEntryTF, MODE_HIGH, InpSwingBars, 1);
+         if(iH >= 0) ref = iHigh(g_sym, InpEntryTF, iH);
+      }
+      MqlTick t0;
+      if(ref > 0.0 && SymbolInfoTick(g_sym, t0))
+      {
+         double px = (dir > 0) ? t0.ask : t0.bid;
+         double d  = ((dir > 0) ? (px - ref) : (ref - px)) + 0.25 * atr;
+         slDist = MathMin(MathMax(d, atr * InpSL_MinATR), atr * InpSL_ATR);
+      }
+   }
+   slDist = MathMax(slDist, minDist);
+   double tpDist  = MathMax(MathMax(atr * InpTP_ATR, slDist * InpMinRR), minDist);
    double lots    = NormLots(InpLots);
    ENUM_ORDER_TYPE type = (dir > 0) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
 
@@ -365,6 +439,7 @@ void ManagePositions()
                             SymbolInfoInteger(g_sym, SYMBOL_TRADE_FREEZE_LEVEL));
    double minDist = (double)(lvl + 5) * point;
    bool   friday  = IsFridayExit();
+   double step    = MathMax(atr * InpTrailStepATR, 5 * point);
 
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
@@ -389,7 +464,7 @@ void ManagePositions()
          double cand = MathMax(open + 10 * point, tk.bid - atr * InpTrail_ATR);
          if(cand > tk.bid - minDist) cand = tk.bid - minDist;
          cand = NormalizeDouble(cand, digits);
-         if(cand > sl + 5 * point || sl == 0.0)
+         if(cand > sl + step || sl == 0.0)
          {
             if(trade.PositionModify(ticket, cand, tp))
                PrintFormat("BUY #%I64u SL moved to %.2f", ticket, cand);
@@ -401,7 +476,7 @@ void ManagePositions()
          double cand = MathMin(open - 10 * point, tk.ask + atr * InpTrail_ATR);
          if(cand < tk.ask + minDist) cand = tk.ask + minDist;
          cand = NormalizeDouble(cand, digits);
-         if(sl == 0.0 || cand < sl - 5 * point)
+         if(sl == 0.0 || cand < sl - step)
          {
             if(trade.PositionModify(ticket, cand, tp))
                PrintFormat("SELL #%I64u SL moved to %.2f", ticket, cand);
@@ -430,21 +505,27 @@ void CheckEntry()
       block = StringFormat("spread too high (%d)", (int)SymbolInfoInteger(g_sym, SYMBOL_SPREAD));
    else
    {
-      int trades; double closedPL; datetime lastClose;
-      DayStats(trades, closedPL, lastClose);
+      int trades, consec; double closedPL; datetime lastClose;
+      DayStats(trades, closedPL, lastClose, consec);
       double startBal = AccountInfoDouble(ACCOUNT_BALANCE) - closedPL;
       double lossLim  = startBal * InpMaxDailyLossPct / 100.0;
       if(trades >= InpMaxTradesPerDay)
          block = StringFormat("max trades today (%d)", trades);
       else if(closedPL + FloatingPL() <= -lossLim)
          block = StringFormat("daily loss limit hit (%.2f)", closedPL);
+      else if(InpMaxDailyLossUSD > 0.0 && closedPL + FloatingPL() <= -InpMaxDailyLossUSD)
+         block = StringFormat("daily loss limit in money hit (%.2f)", closedPL);
+      else if(InpMaxConsecLosses > 0 && consec >= InpMaxConsecLosses && lastClose > 0 &&
+              TimeCurrent() - lastClose < InpLossPauseMin * 60)
+         block = StringFormat("pause after %d losses in a row", consec);
       else if(lastClose > 0 && TimeCurrent() - lastClose < InpCooldownBars * PeriodSeconds(InpEntryTF))
          block = "cooldown after last trade";
    }
 
    string s = (sig > 0) ? "BUY" : ((sig < 0) ? "SELL" : "NONE");
    string b = (block == "") ? "" : (" | skip: " + block);
-   PrintFormat("[%s] %s signal=%s%s", TimeToString(iTime(g_sym, InpEntryTF, 1)), info, s, b);
+   string f = (g_filter == "") ? "" : (" | filtered: " + g_filter);
+   PrintFormat("[%s] %s signal=%s%s%s", TimeToString(iTime(g_sym, InpEntryTF, 1)), info, s, f, b);
 
    if(sig == 0 || block != "")
       return;

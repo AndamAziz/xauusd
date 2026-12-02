@@ -40,6 +40,9 @@ mkdir -p "$EXP" "$MT5DIR/config"
 if [ -f "$EXP/XAUUSD_SmartBot.ex5" ] && cmp -s "$SRC" "$EXP/XAUUSD_SmartBot.mq5"; then
   log "EA already compiled (source unchanged)"
 else
+  # keep the last working build, so a failed compile never stops the bot
+  [ -f "$EXP/XAUUSD_SmartBot.ex5" ] && cp -f "$EXP/XAUUSD_SmartBot.ex5" "$BASE/XAUUSD_SmartBot.ex5.good"
+  [ -f "$EXP/XAUUSD_SmartBot.mq5" ] && cp -f "$EXP/XAUUSD_SmartBot.mq5" "$BASE/XAUUSD_SmartBot.mq5.good"
   cp "$SRC" "$EXP/"
   rm -f "$EXP/XAUUSD_SmartBot.ex5" "$EXP"/*.log
   ME=$(cd "$MT5DIR" && ls | grep -i "^metaeditor64.exe$" | head -1); ME="${ME:-MetaEditor64.exe}"
@@ -56,7 +59,13 @@ else
   done
   if [ ! -f "$EXP/XAUUSD_SmartBot.ex5" ]; then
     log "COMPILE FAILED. wine output:"; tail -n 15 "$BASE/logs/compile-wine.log" | tee -a "$LOG"
-    sleep 120; exit 1
+    if [ -f "$BASE/XAUUSD_SmartBot.ex5.good" ]; then
+      log "Using the PREVIOUS working version of the bot instead"
+      cp -f "$BASE/XAUUSD_SmartBot.ex5.good" "$EXP/XAUUSD_SmartBot.ex5"
+      [ -f "$BASE/XAUUSD_SmartBot.mq5.good" ] && cp -f "$BASE/XAUUSD_SmartBot.mq5.good" "$EXP/XAUUSD_SmartBot.mq5"
+    else
+      sleep 120; exit 1
+    fi
   fi
 fi
 log "Compile OK"
