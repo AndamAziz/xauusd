@@ -1,7 +1,7 @@
 //+------------------------------------------------------------------+
 //|                                              XAUUSD_SmartBot.mq5 |
 //|  Gold (XAUUSD) trend-following Expert Advisor for MetaTrader 5   |
-//|  v2.2: demo-only guard, fail-closed limits, full diagnostics     |
+//|  v3.0: SCALP mode (BUY and SELL on every move) + v2.2 safety     |
 //|  - M15 trend filter (EMA50 / EMA200), M5 pullback entry          |
 //|  - Anti-chase: needs room to move, not extended, calm volatility |
 //|  - Swing-based stop loss, ATR take profit, breakeven, trailing   |
@@ -12,13 +12,13 @@
 //+------------------------------------------------------------------+
 #property copyright "AndamAziz"
 #property link      "https://github.com/AndamAziz/xauusd"
-#property version   "2.22"
+#property version   "3.00"
 #property description "XAUUSD Smart Bot - automatic BUY/SELL on gold, fixed lot."
 
 #include <Trade\Trade.mqh>
 #include <Trade\PositionInfo.mqh>
 
-#define EA_VERSION   "v2.2.2"
+#define EA_VERSION   "v3.0"
 #define REAL_KEY     "I_ACCEPT_REAL_RISK"
 #define BARS_FILE    "XAUUSD_SmartBot_v22_bars.csv"
 #define TRADES_FILE  "XAUUSD_SmartBot_v22_trades.csv"
@@ -71,13 +71,33 @@ input double          InpTrail_ATR       = 0.7;        // Trailing distance = N 
 input double          InpTrailStepATR    = 0.1;        // Move the trailing stop only in steps of N x ATR
 input int             InpMinModifySec    = 10;         // Min seconds between two SL changes of the same position (0 = off)
 input int             InpMaxSpreadPts    = 60;         // Max spread (points)
-input int             InpMaxTradesPerDay = 15;         // Max new trades per day
+input int             InpMaxTradesPerDay = 40;         // Max new trades per day
 input double          InpMaxDailyLossPct = 3.0;        // Stop trading for the day after this % loss
 input double          InpMaxDailyLossUSD = 25.0;       // SOFT limit: no new trades after this much loss (account currency, 0 = off)
 input double          InpHardLossUSD     = 35.0;       // HARD limit: close this bot's open positions at this much loss (0 = off)
-input int             InpMaxConsecLosses = 2;          // Pause after N losing trades in a row (0 = off)
-input int             InpLossPauseMin    = 45;         // Pause length in minutes
-input int             InpCooldownBars    = 2;          // Bars to wait after a trade closes
+input int             InpMaxConsecLosses = 3;          // Pause after N losing trades in a row (0 = off)
+input int             InpLossPauseMin    = 15;         // Pause length in minutes
+input int             InpCooldownBars    = 1;          // Bars to wait after a trade closes
+
+//--- Scalp mode
+input group "Scalp mode (trade every move, BUY and SELL)"
+input bool            InpScalpMode       = true;       // ON: also enter on momentum candles in the M5 direction (no deep pullback needed)
+input double          InpScalpADX        = 20.0;       // Min M5 ADX for a scalp entry
+input double          InpScalpBodyATR    = 0.25;       // Signal candle body at least N x ATR
+input double          InpScalpMaxExtATR  = 2.5;        // Skip if price is > N x ATR away from EMA20
+input double          InpScalpMaxATRRatio= 2.5;        // Skip if ATR > N x its 50-bar average
+input double          InpScalpCounterADX = 28.0;       // Against the M15 trend only if ADX >= this
+input double          InpScalpRSIMin     = 50.0;       // BUY RSI min (SELL uses 100 - this as max)
+input double          InpScalpRSIMax     = 82.0;       // BUY RSI max (SELL uses 100 - this as min)
+input double          InpScalpSL_MinATR  = 0.7;        // Scalp stop loss minimum (x ATR)
+input double          InpScalpSL_MaxATR  = 1.1;        // Scalp stop loss maximum (x ATR)
+input double          InpScalpTP_ATR     = 1.0;        // Scalp take profit (x ATR)
+input double          InpScalpMinRR      = 0.9;        // Scalp TP at least N x the stop distance
+input double          InpScalpBE_ATR     = 0.4;        // Scalp: breakeven after N x ATR profit
+input double          InpScalpTrail_ATR  = 0.35;       // Scalp: trailing distance (x ATR)
+input int             InpScalpBankMin    = 15;         // Scalp: after N minutes close the trade if it is in profit (0 = off)
+input double          InpScalpBankATR    = 0.2;        // ... and profit is at least N x ATR (covers the spread)
+input double          InpScalpMaxSpreadTP= 0.25;       // Skip if spread > N x take-profit distance
 
 //--- Time
 input group "Trading hours (broker server time)"
@@ -126,11 +146,12 @@ struct DiagT
    double   o, h, l, c, fast, slow, rsi, adx, pdi, mdi, atr, avgAtr, tc, tMid, tFast, tSlow;
    double   lowN, highN, roomBuyAtr, roomSellAtr, extAtr;
    bool     fastUp, fastDn, momUp, momDn, trendUp, trendDn, strong, calm;
-   bool     pbBuy, pbSell, boBuy, boSell, volOK;
+   bool     pbBuy, pbSell, boBuy, boSell, volOK, scBuy, scSell;
    string   fails;
 };
 DiagT         g_d;
 bool          g_fileWarned = false;
+string        g_sigMode    = "PULLBACK";   // which rule produced the signal (PULLBACK or SCALP)
 
 //+------------------------------------------------------------------+
 //| Find the gold symbol (handles broker suffixes like XAUUSD+, .r)  |
@@ -589,6 +610,61 @@ int GetSignal(double &atr, string &info)
    bool buy  = buyBase  && roomBuy  && notExt && volOK;
    bool sell = sellBase && roomSell && notExt && volOK;
 
+   // --- SCALP entries: follow the M5 direction on a strong candle, no deep pullback needed ---
+   bool   scBuy = false, scSell = false;
+   string scFails = "";
+   if(InpScalpMode)
+   {
+      double body   = MathAbs(c - o);
+      double rng    = h - l;
+      bool bodyOK   = (body >= InpScalpBodyATR * atr);
+      bool closeHi  = (rng > 0.0 && (c - l) >= 0.6 * rng);
+      bool closeLo  = (rng > 0.0 && (h - c) >= 0.6 * rng);
+      bool adxS     = (adx >= InpScalpADX);
+      bool extS     = (ext <= InpScalpMaxExtATR * atr);
+      bool volS     = (atr <= InpScalpMaxATRRatio * avgAtr);
+      bool counterUp = trendDn && adx < InpScalpCounterADX;   // BUY against a weak M15 downtrend
+      bool counterDn = trendUp && adx < InpScalpCounterADX;   // SELL against a weak M15 uptrend
+      bool rsiSB    = (rsi >= InpScalpRSIMin && rsi <= InpScalpRSIMax);
+      bool rsiSS    = (rsi <= 100.0 - InpScalpRSIMin && rsi >= 100.0 - InpScalpRSIMax);
+      bool dirUp    = (fast > slow && c > fast && pdi > mdi);
+      bool dirDn    = (fast < slow && c < fast && mdi > pdi);
+      scBuy  = dirUp && adxS && c > o && bodyOK && closeHi && extS && volS && calm && rsiSB && !counterUp;
+      scSell = dirDn && adxS && c < o && bodyOK && closeLo && extS && volS && calm && rsiSS && !counterDn;
+      if(scBuy || scSell)
+         scFails = "scalp: signal; ";
+      else if(dirUp)
+      {
+         scFails = "scalp BUY blocked: ";
+         if(!adxS)      scFails += "ADX low, ";
+         if(!(c > o))   scFails += "candle not bullish, ";
+         if(!bodyOK)    scFails += "body small, ";
+         if(!closeHi)   scFails += "weak close, ";
+         if(!extS)      scFails += "too extended, ";
+         if(!volS)      scFails += "volatility high, ";
+         if(!calm)      scFails += "candle too big, ";
+         if(!rsiSB)     scFails += "RSI outside, ";
+         if(counterUp)  scFails += "against M15 trend, ";
+         scFails += "; ";
+      }
+      else if(dirDn)
+      {
+         scFails = "scalp SELL blocked: ";
+         if(!adxS)      scFails += "ADX low, ";
+         if(!(c < o))   scFails += "candle not bearish, ";
+         if(!bodyOK)    scFails += "body small, ";
+         if(!closeLo)   scFails += "weak close, ";
+         if(!extS)      scFails += "too extended, ";
+         if(!volS)      scFails += "volatility high, ";
+         if(!calm)      scFails += "candle too big, ";
+         if(!rsiSS)     scFails += "RSI outside, ";
+         if(counterDn)  scFails += "against M15 trend, ";
+         scFails += "; ";
+      }
+      else
+         scFails = "scalp: M5 direction unclear; ";
+   }
+
    g_filter = "";
    if((buyBase && !buy) || (sellBase && !sell))
    {
@@ -638,13 +714,16 @@ int GetSignal(double &atr, string &info)
    g_d.fastUp = fastUp; g_d.fastDn = fastDn; g_d.momUp = momUp; g_d.momDn = momDn;
    g_d.trendUp = trendUp; g_d.trendDn = trendDn; g_d.strong = strong; g_d.calm = calm;
    g_d.pbBuy = pbBuy; g_d.pbSell = pbSell; g_d.boBuy = boBuy; g_d.boSell = boSell; g_d.volOK = volOK;
-   g_d.fails = fails;
+   g_d.fails = fails + scFails;
+   g_d.scBuy = scBuy; g_d.scSell = scSell;
 
    string tr = trendUp ? "UP" : (trendDn ? "DOWN" : "FLAT");
    info = StringFormat("trend=%s adx=%.1f rsi=%.1f atr=%.2f", tr, adx, rsi, atr);
 
-   if(buy && InpAllowBuy)   return 1;
-   if(sell && InpAllowSell) return -1;
+   if(buy && InpAllowBuy)   { g_sigMode = "PULLBACK"; return 1; }
+   if(sell && InpAllowSell) { g_sigMode = "PULLBACK"; return -1; }
+   if(scBuy && InpAllowBuy)   { g_sigMode = "SCALP"; return 1; }
+   if(scSell && InpAllowSell) { g_sigMode = "SCALP"; return -1; }
    return 0;
 }
 
@@ -660,7 +739,12 @@ bool OpenTrade(const int dir, const double atr)
    double point   = SymbolInfoDouble(g_sym, SYMBOL_POINT);
    int    digits  = (int)SymbolInfoInteger(g_sym, SYMBOL_DIGITS);
    double minDist = (double)(SymbolInfoInteger(g_sym, SYMBOL_TRADE_STOPS_LEVEL) + 10) * point;
-   double slDist  = atr * InpSL_ATR;
+   bool   sc      = (g_sigMode == "SCALP");
+   double slMaxA  = sc ? InpScalpSL_MaxATR : InpSL_ATR;
+   double slMinA  = sc ? InpScalpSL_MinATR : InpSL_MinATR;
+   double tpA     = sc ? InpScalpTP_ATR    : InpTP_ATR;
+   double rrA     = sc ? InpScalpMinRR     : InpMinRR;
+   double slDist  = atr * slMaxA;
    double swingRef = 0.0;
    if(InpUseSwingSL)
    {
@@ -681,11 +765,20 @@ bool OpenTrade(const int dir, const double atr)
       {
          double px = (dir > 0) ? t0.ask : t0.bid;
          double d  = ((dir > 0) ? (px - ref) : (ref - px)) + 0.25 * atr;
-         slDist = MathMin(MathMax(d, atr * InpSL_MinATR), atr * InpSL_ATR);
+         slDist = MathMin(MathMax(d, atr * slMinA), atr * slMaxA);
       }
    }
    slDist = MathMax(slDist, minDist);
-   double tpDist  = MathMax(MathMax(atr * InpTP_ATR, slDist * InpMinRR), minDist);
+   double tpDist  = MathMax(MathMax(atr * tpA, slDist * rrA), minDist);
+   if(sc)
+   {
+      double spreadPx = (double)SymbolInfoInteger(g_sym, SYMBOL_SPREAD) * point;
+      if(spreadPx > InpScalpMaxSpreadTP * tpDist)
+      {
+         PrintFormat("SCALP skipped: spread %.2f is more than %.0f%% of the take-profit distance %.2f", spreadPx, InpScalpMaxSpreadTP * 100.0, tpDist);
+         return false;
+      }
+   }
    double lots    = NormLots(InpLots);
    ENUM_ORDER_TYPE type = (dir > 0) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
 
@@ -725,8 +818,8 @@ bool OpenTrade(const int dir, const double atr)
          double slip = (dir > 0) ? (fill - price) : (price - fill);   // positive = worse than requested
          int    sprd = (int)SymbolInfoInteger(g_sym, SYMBOL_SPREAD);
          PrintFormat(">>> OPENED %s %.2f %s @ %.2f  SL=%.2f  TP=%.2f", dir > 0 ? "BUY" : "SELL", lots, g_sym, fill, sl, tp);
-         PrintFormat("    ORDER DETAIL: requested=%.2f fill=%.2f slippage=%.2f spread=%d pts SLdist=%.2f (%.2f ATR) TPdist=%.2f (%.2f ATR) swingRef=%.2f atr=%.2f retcode=%u exec=%u ms attempt=%d",
-                     price, fill, slip, sprd, slDist, slDist / atr, tpDist, tpDist / atr, swingRef, atr, rc, ms, attempt);
+         PrintFormat("    ORDER DETAIL [%s]: requested=%.2f fill=%.2f slippage=%.2f spread=%d pts SLdist=%.2f (%.2f ATR) TPdist=%.2f (%.2f ATR) swingRef=%.2f atr=%.2f retcode=%u exec=%u ms attempt=%d",
+                     g_sigMode, price, fill, slip, sprd, slDist, slDist / atr, tpDist, tpDist / atr, swingRef, atr, rc, ms, attempt);
          // log the POSITION ticket (same number as in SL_MOVE and CLOSE rows)
          ulong posTicket = trade.ResultOrder();
          for(int pi = PositionsTotal() - 1; pi >= 0; pi--)
@@ -738,7 +831,7 @@ bool OpenTrade(const int dir, const double atr)
             PrintFormat("WARNING: SLOW ORDER EXECUTION: %u ms (normal is about 100 ms). Check VPS network/load.", ms);
          TradeCsv("OPEN", posTicket, dir > 0 ? "BUY" : "SELL", lots, fill, sl, tp, atr, "signal",
                   0, 0, 0, 0,
-                  StringFormat("req=%.2f slip=%.2f spread=%d swingRef=%.2f exec_ms=%u%s deal=%I64u", price, slip, sprd, swingRef, ms,
+                  "mode=" + g_sigMode + " " + StringFormat("req=%.2f slip=%.2f spread=%d swingRef=%.2f exec_ms=%u%s deal=%I64u", price, slip, sprd, swingRef, ms,
                                ms > 2000 ? " SLOW" : "", trade.ResultDeal()));
          g_nextRisk = 0;
          return true;
@@ -803,6 +896,8 @@ void ManagePositions()
    double minDist = (double)(lvl + 5) * point;
    bool   friday  = IsFridayExit();
    double step    = MathMax(atr * InpTrailStepATR, 5 * point);
+   double beATR    = InpScalpMode ? InpScalpBE_ATR    : InpBE_ATR;
+   double trailATR = InpScalpMode ? InpScalpTrail_ATR : InpTrail_ATR;
 
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
@@ -822,10 +917,24 @@ void ManagePositions()
          continue;
       }
 
+      // scalp: bank a small profit when the trade did not reach TP within N minutes
+      if(InpScalpMode && InpScalpBankMin > 0)
+      {
+         double cs        = SymbolInfoDouble(g_sym, SYMBOL_TRADE_CONTRACT_SIZE);
+         double bankMoney = InpScalpBankATR * atr * posi.Volume() * cs;
+         long   ageMin    = (long)((TimeCurrent() - posi.Time()) / 60);
+         if(bankMoney > 0.0 && ageMin >= InpScalpBankMin && prof >= bankMoney)
+         {
+            if(trade.PositionClose(ticket))
+               PrintFormat("Scalp: banked profit %.2f after %d min on #%I64u", prof, (int)ageMin, ticket);
+            continue;
+         }
+      }
+
       if(posi.PositionType() == POSITION_TYPE_BUY)
       {
-         if(tk.bid - open < atr * InpBE_ATR) continue;
-         double cand = MathMax(open + 10 * point, tk.bid - atr * InpTrail_ATR);
+         if(tk.bid - open < atr * beATR) continue;
+         double cand = MathMax(open + 10 * point, tk.bid - atr * trailATR);
          if(cand > tk.bid - minDist) cand = tk.bid - minDist;
          cand = NormalizeDouble(cand, digits);
          if(cand > sl + step || sl == 0.0)
@@ -841,8 +950,8 @@ void ManagePositions()
       }
       else
       {
-         if(open - tk.ask < atr * InpBE_ATR) continue;
-         double cand = MathMin(open - 10 * point, tk.ask + atr * InpTrail_ATR);
+         if(open - tk.ask < atr * beATR) continue;
+         double cand = MathMin(open - 10 * point, tk.ask + atr * trailATR);
          if(cand < tk.ask + minDist) cand = tk.ask + minDist;
          cand = NormalizeDouble(cand, digits);
          if(sl == 0.0 || cand < sl - step)
@@ -901,6 +1010,7 @@ void CheckEntry()
    }
 
    string s = (sig > 0) ? "BUY" : ((sig < 0) ? "SELL" : "NONE");
+   if(sig != 0) s += "(" + g_sigMode + ")";
    string b = (block == "") ? "" : (" | skip: " + block);
    string f = (g_filter == "") ? "" : (" | filtered: " + g_filter);
    PrintFormat("[%s] %s signal=%s%s%s", TimeToString(iTime(g_sym, InpEntryTF, 1)), info, s, f, b);
@@ -911,8 +1021,8 @@ void CheckEntry()
    int    spr = (int)SymbolInfoInteger(g_sym, SYMBOL_SPREAD);
    if(g_d.valid)
    {
-      PrintFormat("DIAG M5: ema20=%.2f ema50=%.2f +DI=%.1f -DI=%.1f atr=%.2f avgATR=%.2f | M15: close=%.2f ema20=%.2f ema50=%.2f ema200=%.2f | trend: fastUp=%d fastDn=%d momUp=%d momDn=%d | pbBuy=%d pbSell=%d | room(buy/sell ATR)=%.2f/%.2f ext=%.2f ATR volOK=%d | failed: %s",
-                  g_d.fast, g_d.slow, g_d.pdi, g_d.mdi, g_d.atr, g_d.avgAtr, g_d.tc, g_d.tMid, g_d.tFast, g_d.tSlow,
+      PrintFormat("DIAG M5 [scalpBuy=%d scalpSell=%d]: ema20=%.2f ema50=%.2f +DI=%.1f -DI=%.1f atr=%.2f avgATR=%.2f | M15: close=%.2f ema20=%.2f ema50=%.2f ema200=%.2f | trend: fastUp=%d fastDn=%d momUp=%d momDn=%d | pbBuy=%d pbSell=%d | room(buy/sell ATR)=%.2f/%.2f ext=%.2f ATR volOK=%d | failed: %s",
+                  g_d.scBuy, g_d.scSell, g_d.fast, g_d.slow, g_d.pdi, g_d.mdi, g_d.atr, g_d.avgAtr, g_d.tc, g_d.tMid, g_d.tFast, g_d.tSlow,
                   g_d.fastUp, g_d.fastDn, g_d.momUp, g_d.momDn, g_d.pbBuy, g_d.pbSell,
                   g_d.roomBuyAtr, g_d.roomSellAtr, g_d.extAtr, g_d.volOK, g_d.fails == "" ? "-" : g_d.fails);
    }
@@ -1059,7 +1169,7 @@ int OnInit()
 
    long   mode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
    string mt   = (mode == ACCOUNT_TRADE_MODE_DEMO) ? "DEMO" : ((mode == ACCOUNT_TRADE_MODE_REAL) ? "REAL" : "CONTEST");
-   PrintFormat("XAUUSD SmartBot %s (build 2.22) started | account %I64d @ %s | %s | currency %s | symbol %s | lot %.2f | magic %I64u",
+   PrintFormat("XAUUSD SmartBot %s (build 3.00) started | account %I64d @ %s | %s | currency %s | symbol %s | lot %.2f | magic %I64u",
                EA_VERSION, AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_SERVER), mt,
                AccountInfoString(ACCOUNT_CURRENCY), g_sym, NormLots(InpLots), InpMagic);
    PrintFormat("GUARD: InpDemoOnly=%s, real confirm key %s | limits: soft -%.2f, hard -%.2f, %.1f%%, max trades %d, loss streak %d -> pause %d min",

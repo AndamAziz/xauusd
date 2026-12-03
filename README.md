@@ -52,3 +52,10 @@ xauusd start
 - Restart with an open position: the position is found again, logged, and managed (breakeven/trailing); no new trade.
 - Diagnostics: one DIAG + RISK line per M5 bar, order/close details with reason, and CSV files in `MQL5/Files`: `XAUUSD_SmartBot_v22_bars.csv`, `XAUUSD_SmartBot_v22_trades.csv`.
 - v2.2.2: SL changes check that the position still exists (no false error when TP/SL closes it at the same moment) and are at least 10 s apart per position (`InpMinModifySec`, kinder to a real broker).
+
+## v3.0 (SCALP mode)
+- Trades **both directions on every move**: besides the old pullback entry, a strong M5 candle in the M5 direction (EMA20/EMA50, +DI/-DI, ADX >= 20, body >= 0.25 ATR, strong close, not > 2.5 ATR from EMA20) is entered at once. No deep pullback and no "room" filter needed.
+- Scalp exits: SL 0.7-1.1 ATR (swing based), TP 1.0 ATR, breakeven at 0.4 ATR, trailing 0.35 ATR, and a small profit is banked after 15 min.
+- Skips when spread > 25% of the TP distance. Cooldown 1 bar, pause 15 min after 3 losses in a row, up to 40 trades/day.
+- All v2.2 safety stays: demo-only guard, soft -25 / hard -35 daily loss (incl. open position), fail-closed history.
+- Switch off with `InpScalpMode=false` (back to v2.2 behaviour, but the new limits stay).
