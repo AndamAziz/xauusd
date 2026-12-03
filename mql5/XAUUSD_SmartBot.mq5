@@ -12,13 +12,13 @@
 //+------------------------------------------------------------------+
 #property copyright "AndamAziz"
 #property link      "https://github.com/AndamAziz/xauusd"
-#property version   "3.10"
+#property version   "3.11"
 #property description "XAUUSD Smart Bot - automatic BUY/SELL on gold, fixed lot."
 
 #include <Trade\Trade.mqh>
 #include <Trade\PositionInfo.mqh>
 
-#define EA_VERSION   "v3.1"
+#define EA_VERSION   "v3.1.1"
 #define REAL_KEY     "I_ACCEPT_REAL_RISK"
 #define BARS_FILE    "XAUUSD_SmartBot_v22_bars.csv"
 #define TRADES_FILE  "XAUUSD_SmartBot_v22_trades.csv"
@@ -1034,7 +1034,7 @@ void CheckEntry()
    }
    else
       Print("DIAG: ", g_d.fails);
-   PrintFormat("RISK: trades today %d/%d | closed P/L %.2f | open P/L %.2f | day loss %.2f (soft -%.2f, hard -%.2f) | losing streak %d | history %s | balance %.2f equity %.2f",
+   PrintFormat("RISK: trades today %d/%d | closed P/L %.2f | open P/L %.2f | day P/L %+.2f (stop new trades at -%.2f, close all at -%.2f) | losing streak %d | history %s | balance %.2f equity %.2f",
                g_trades, InpMaxTradesPerDay, g_closedPL, g_floating, g_dayLoss, InpMaxDailyLossUSD, InpHardLossUSD,
                g_consec, g_histOK ? "OK" : "FAIL", AccountInfoDouble(ACCOUNT_BALANCE), AccountInfoDouble(ACCOUNT_EQUITY));
 
@@ -1175,7 +1175,7 @@ int OnInit()
 
    long   mode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
    string mt   = (mode == ACCOUNT_TRADE_MODE_DEMO) ? "DEMO" : ((mode == ACCOUNT_TRADE_MODE_REAL) ? "REAL" : "CONTEST");
-   PrintFormat("XAUUSD SmartBot %s (build 3.10) started | account %I64d @ %s | %s | currency %s | symbol %s | lot %.2f | magic %I64u",
+   PrintFormat("XAUUSD SmartBot %s (build 3.11) started | account %I64d @ %s | %s | currency %s | symbol %s | lot %.2f | magic %I64u",
                EA_VERSION, AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_SERVER), mt,
                AccountInfoString(ACCOUNT_CURRENCY), g_sym, NormLots(InpLots), InpMagic);
    PrintFormat("GUARD: InpDemoOnly=%s, real confirm key %s | limits: soft -%.2f, hard -%.2f, %.1f%%, max trades %d, loss streak %d -> pause %d min",
