@@ -59,3 +59,7 @@ xauusd start
 - Skips when spread > 25% of the TP distance. Cooldown 1 bar, pause 15 min after 3 losses in a row, up to 40 trades/day.
 - All v2.2 safety stays: demo-only guard, soft -25 / hard -35 daily loss (incl. open position), fail-closed history.
 - Switch off with `InpScalpMode=false` (back to v2.2 behaviour, but the new limits stay).
+
+## v3.1
+- Scalp entries no longer miss the start/middle of strong runs: when ADX >= 35 the extension limit is 4.0 ATR (was 2.5), and at the start of a run (EMAs still late) a strong ADX with price beyond both EMAs is enough.
+- `tools/replay.py`: replays the scalp rules on the bot's own bars CSV and simulates the trades (rough estimate): `python3 /opt/XAUUSD/repo/tools/replay.py "" 2026.12.03` (or give the CSV path).

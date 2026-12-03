@@ -12,13 +12,13 @@
 //+------------------------------------------------------------------+
 #property copyright "AndamAziz"
 #property link      "https://github.com/AndamAziz/xauusd"
-#property version   "3.00"
+#property version   "3.10"
 #property description "XAUUSD Smart Bot - automatic BUY/SELL on gold, fixed lot."
 
 #include <Trade\Trade.mqh>
 #include <Trade\PositionInfo.mqh>
 
-#define EA_VERSION   "v3.0"
+#define EA_VERSION   "v3.1"
 #define REAL_KEY     "I_ACCEPT_REAL_RISK"
 #define BARS_FILE    "XAUUSD_SmartBot_v22_bars.csv"
 #define TRADES_FILE  "XAUUSD_SmartBot_v22_trades.csv"
@@ -85,6 +85,8 @@ input bool            InpScalpMode       = true;       // ON: also enter on mome
 input double          InpScalpADX        = 20.0;       // Min M5 ADX for a scalp entry
 input double          InpScalpBodyATR    = 0.25;       // Signal candle body at least N x ATR
 input double          InpScalpMaxExtATR  = 2.5;        // Skip if price is > N x ATR away from EMA20
+input double          InpScalpStrongADX  = 35.0;       // Strong trend: when ADX >= this, the extension limit below is used
+input double          InpScalpMaxExtStrongATR = 4.0;   // Extension limit in a strong trend (do not miss big runs)
 input double          InpScalpMaxATRRatio= 2.5;        // Skip if ATR > N x its 50-bar average
 input double          InpScalpCounterADX = 28.0;       // Against the M15 trend only if ADX >= this
 input double          InpScalpRSIMin     = 50.0;       // BUY RSI min (SELL uses 100 - this as max)
@@ -621,14 +623,18 @@ int GetSignal(double &atr, string &info)
       bool closeHi  = (rng > 0.0 && (c - l) >= 0.6 * rng);
       bool closeLo  = (rng > 0.0 && (h - c) >= 0.6 * rng);
       bool adxS     = (adx >= InpScalpADX);
-      bool extS     = (ext <= InpScalpMaxExtATR * atr);
+      double extLim = (adx >= InpScalpStrongADX) ? InpScalpMaxExtStrongATR : InpScalpMaxExtATR;
+      bool extS     = (ext <= extLim * atr);
       bool volS     = (atr <= InpScalpMaxATRRatio * avgAtr);
       bool counterUp = trendDn && adx < InpScalpCounterADX;   // BUY against a weak M15 downtrend
       bool counterDn = trendUp && adx < InpScalpCounterADX;   // SELL against a weak M15 uptrend
       bool rsiSB    = (rsi >= InpScalpRSIMin && rsi <= InpScalpRSIMax);
       bool rsiSS    = (rsi <= 100.0 - InpScalpRSIMin && rsi >= 100.0 - InpScalpRSIMax);
-      bool dirUp    = (fast > slow && c > fast && pdi > mdi);
-      bool dirDn    = (fast < slow && c < fast && mdi > pdi);
+      // M5 direction. At the start of a run the EMAs are late, so a strong ADX with price beyond both EMAs is enough.
+      bool earlyUp  = (c > slow && adx >= InpScalpADX + 10.0);
+      bool earlyDn  = (c < slow && adx >= InpScalpADX + 10.0);
+      bool dirUp    = (c > fast && pdi > mdi && (fast > slow || earlyUp));
+      bool dirDn    = (c < fast && mdi > pdi && (fast < slow || earlyDn));
       scBuy  = dirUp && adxS && c > o && bodyOK && closeHi && extS && volS && calm && rsiSB && !counterUp;
       scSell = dirDn && adxS && c < o && bodyOK && closeLo && extS && volS && calm && rsiSS && !counterDn;
       if(scBuy || scSell)
@@ -1169,7 +1175,7 @@ int OnInit()
 
    long   mode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
    string mt   = (mode == ACCOUNT_TRADE_MODE_DEMO) ? "DEMO" : ((mode == ACCOUNT_TRADE_MODE_REAL) ? "REAL" : "CONTEST");
-   PrintFormat("XAUUSD SmartBot %s (build 3.00) started | account %I64d @ %s | %s | currency %s | symbol %s | lot %.2f | magic %I64u",
+   PrintFormat("XAUUSD SmartBot %s (build 3.10) started | account %I64d @ %s | %s | currency %s | symbol %s | lot %.2f | magic %I64u",
                EA_VERSION, AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_SERVER), mt,
                AccountInfoString(ACCOUNT_CURRENCY), g_sym, NormLots(InpLots), InpMagic);
    PrintFormat("GUARD: InpDemoOnly=%s, real confirm key %s | limits: soft -%.2f, hard -%.2f, %.1f%%, max trades %d, loss streak %d -> pause %d min",
@@ -1181,6 +1187,10 @@ int OnInit()
                InpMinADX, InpMinRoomATR, InpMaxExtATR, InpMaxATRRatio, InpSL_MinATR, InpSL_ATR, InpTP_ATR, InpMinRR,
                InpBE_ATR, InpTrail_ATR, InpMaxSpreadPts, InpStartHour, InpEndHour, InpFridayClose ? "true" : "false",
                InpFridayCloseHour, InpCooldownBars);
+   PrintFormat("SCALP INPUTS: on=%s ADX>=%.0f body>=%.2f ATR ext<=%.1f (strong ADX>=%.0f: %.1f) volRatio<=%.1f RSI %.0f-%.0f counter-trend ADX>=%.0f | SL %.1f-%.1f TP %.1f RR %.1f | BE %.1f trail %.2f | bank %d min @ %.2f ATR | spread<=%.0f%% of TP",
+               InpScalpMode ? "true" : "false", InpScalpADX, InpScalpBodyATR, InpScalpMaxExtATR, InpScalpStrongADX, InpScalpMaxExtStrongATR,
+               InpScalpMaxATRRatio, InpScalpRSIMin, InpScalpRSIMax, InpScalpCounterADX, InpScalpSL_MinATR, InpScalpSL_MaxATR,
+               InpScalpTP_ATR, InpScalpMinRR, InpScalpBE_ATR, InpScalpTrail_ATR, InpScalpBankMin, InpScalpBankATR, InpScalpMaxSpreadTP * 100.0);
    PrintFormat("TIME: server %s, UTC %s, offset %d h | symbol digits %d, stops level %d, spread %d pts",
                TimeToString(TimeCurrent(), TIME_DATE | TIME_SECONDS), TimeToString(TimeGMT(), TIME_DATE | TIME_SECONDS),
                (int)((TimeTradeServer() - TimeGMT()) / 3600), (int)SymbolInfoInteger(g_sym, SYMBOL_DIGITS),
