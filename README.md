@@ -63,3 +63,8 @@ xauusd start
 ## v3.1
 - Scalp entries no longer miss the start/middle of strong runs: when ADX >= 35 the extension limit is 4.0 ATR (was 2.5), and at the start of a run (EMAs still late) a strong ADX with price beyond both EMAs is enough.
 - `tools/replay.py`: replays the scalp rules on the bot's own bars CSV and simulates the trades (rough estimate): `python3 /opt/XAUUSD/repo/tools/replay.py "" 2026.12.03` (or give the CSV path).
+
+## v3.2 (2026-12-03 evening)
+Exit change for SCALP mode, based on 25 real bot trades of the day (16 wins, 9 losses, avg win +4.02, avg loss -8.15, net -9.05)
+and the replay grid: scalp SL max 1.1 -> 0.8 ATR (smaller losses), scalp TP 1.0 -> 1.8 ATR (let winners run; BE 0.4 / trail 0.35 / bank still lock small profits).
+Honest note: one day only, replay is a rough estimate and was too optimistic vs live. Judge after 30+ clean trades; revert by setting the two inputs back.

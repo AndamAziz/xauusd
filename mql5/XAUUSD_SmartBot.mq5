@@ -12,13 +12,13 @@
 //+------------------------------------------------------------------+
 #property copyright "AndamAziz"
 #property link      "https://github.com/AndamAziz/xauusd"
-#property version   "3.11"
+#property version   "3.20"
 #property description "XAUUSD Smart Bot - automatic BUY/SELL on gold, fixed lot."
 
 #include <Trade\Trade.mqh>
 #include <Trade\PositionInfo.mqh>
 
-#define EA_VERSION   "v3.1.1"
+#define EA_VERSION   "v3.2"
 #define REAL_KEY     "I_ACCEPT_REAL_RISK"
 #define BARS_FILE    "XAUUSD_SmartBot_v22_bars.csv"
 #define TRADES_FILE  "XAUUSD_SmartBot_v22_trades.csv"
@@ -92,8 +92,8 @@ input double          InpScalpCounterADX = 28.0;       // Against the M15 trend 
 input double          InpScalpRSIMin     = 50.0;       // BUY RSI min (SELL uses 100 - this as max)
 input double          InpScalpRSIMax     = 82.0;       // BUY RSI max (SELL uses 100 - this as min)
 input double          InpScalpSL_MinATR  = 0.7;        // Scalp stop loss minimum (x ATR)
-input double          InpScalpSL_MaxATR  = 1.1;        // Scalp stop loss maximum (x ATR)
-input double          InpScalpTP_ATR     = 1.0;        // Scalp take profit (x ATR)
+input double          InpScalpSL_MaxATR  = 0.8;        // Scalp stop loss maximum (x ATR)
+input double          InpScalpTP_ATR     = 1.8;        // Scalp take profit (x ATR)
 input double          InpScalpMinRR      = 0.9;        // Scalp TP at least N x the stop distance
 input double          InpScalpBE_ATR     = 0.4;        // Scalp: breakeven after N x ATR profit
 input double          InpScalpTrail_ATR  = 0.35;       // Scalp: trailing distance (x ATR)
