@@ -8,7 +8,7 @@ This is an estimate to compare rules, NOT a promise of profit."""
 import csv, sys
 
 DEFAULT = "/opt/XAUUSD/wine/drive_c/Program Files/MetaTrader 5/MQL5/Files/XAUUSD_SmartBot_v22_bars.csv"
-path = sys.argv[1] if len(sys.argv) > 1 else DEFAULT
+path = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else DEFAULT
 dfilter = sys.argv[2] if len(sys.argv) > 2 else ""
 
 # --- scalp parameters (same as the EA defaults, v3.1) ---
