@@ -68,3 +68,10 @@ xauusd start
 Exit change for SCALP mode, based on 25 real bot trades of the day (16 wins, 9 losses, avg win +4.02, avg loss -8.15, net -9.05)
 and the replay grid: scalp SL max 1.1 -> 0.8 ATR (smaller losses), scalp TP 1.0 -> 1.8 ATR (let winners run; BE 0.4 / trail 0.35 / bank still lock small profits).
 Honest note: one day only, replay is a rough estimate and was too optimistic vs live. Judge after 30+ clean trades; revert by setting the two inputs back.
+
+## v3.2 + watchdog (2026-12-04)
+Incident: on 2026-12-04 at 12:46 UTC the MT5 terminal lost its broker connection ("scanning network for access points") and never reconnected.
+The process stayed alive, systemd showed "active", but no ticks/bars arrived, so the EA was silent for ~90 minutes and missed a 60 USD spike.
+Fix: `xauusd watchdog-install` (once) adds a systemd timer (every 2 min). If the EA log has no new write for 12 min during market hours
+(Mon-Fri, not Fri after 20:45 UTC, not 20:45-22:30 UTC daily break), it restarts ONLY xauusd.service (max once per 20 min).
+Actions are logged in /opt/XAUUSD/logs/watchdog.log (`xauusd watchdog-log`). Market holidays may cause harmless restarts every 20 min.

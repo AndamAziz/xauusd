@@ -64,6 +64,56 @@ case "${1:-help}" in
     pkill -u "$BOT_USER" 2>/dev/null; sleep 2
     userdel "$BOT_USER" 2>/dev/null; rm -rf "$BASE"
     echo "Removed. (Wine package left installed, it does not run by itself.)";;
+  watchdog)
+    # Run by a systemd timer every 2 minutes. Restarts ONLY xauusd.service when the bot
+    # is silent (no new EA log write) during market hours. Touches nothing else.
+    WLOG="$BASE/logs/watchdog.log"; WSTATE="$BASE/logs/watchdog.last"
+    STALE=720      # seconds without any EA log write = stuck (bot writes every 5 min)
+    COOLDOWN=1200  # never restart more than once per 20 minutes
+    wl(){ echo "$(date -u '+%F %T') UTC $*" >> "$WLOG"; }
+    dow=$(date -u +%u); hm=$((10#$(date -u +%H%M)))
+    # Market closed / reconnect window (UTC): weekends, Fri after 20:45, daily break 20:45-22:30, Mon before 00:30
+    [ "$dow" -ge 6 ] && exit 0
+    [ "$dow" -eq 5 ] && [ "$hm" -ge 2045 ] && exit 0
+    [ "$hm" -ge 2045 ] && [ "$hm" -lt 2230 ] && exit 0
+    [ "$hm" -lt 30 ] && exit 0
+    systemctl is-active --quiet xauusd || exit 0     # stopped on purpose: do nothing
+    ld=$(logdir); f=$(ls -t "$ld"/[0-9]*.log 2>/dev/null | head -1)
+    [ -n "$f" ] || exit 0
+    age=$(( $(date +%s) - $(stat -c %Y "$f") ))
+    [ "$age" -lt "$STALE" ] && exit 0
+    last=$(cat "$WSTATE" 2>/dev/null || echo 0)
+    if [ $(( $(date +%s) - last )) -lt "$COOLDOWN" ]; then exit 0; fi
+    wl "bot silent for ${age}s (log $(basename "$f")) -> restarting xauusd.service"
+    date +%s > "$WSTATE"
+    systemctl restart xauusd
+    wl "restart sent";;
+  watchdog-install)
+    cat > /etc/systemd/system/xauusd-watchdog.service <<EOF
+[Unit]
+Description=XAUUSD SmartBot watchdog (restarts only xauusd.service if silent)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/xauusd watchdog
+EOF
+    cat > /etc/systemd/system/xauusd-watchdog.timer <<EOF
+[Unit]
+Description=Run XAUUSD watchdog every 2 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now xauusd-watchdog.timer
+    echo "Watchdog installed:"; systemctl list-timers xauusd-watchdog.timer --no-pager | head -3;;
+  watchdog-log)
+    tail -n 20 "$BASE/logs/watchdog.log" 2>/dev/null || echo "No watchdog actions yet (that is good).";;
   *)
-    echo "xauusd account | start | stop | restart | status | logs | live | update | vnc | uninstall";;
+    echo "xauusd account | start | stop | restart | status | logs | live | update | watchdog-install | watchdog-log | vnc | uninstall";;
 esac
