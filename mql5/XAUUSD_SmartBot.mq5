@@ -12,13 +12,13 @@
 //+------------------------------------------------------------------+
 #property copyright "AndamAziz"
 #property link      "https://github.com/AndamAziz/xauusd"
-#property version   "3.20"
-#property description "XAUUSD Smart Bot - automatic BUY/SELL on gold, fixed lot."
+#property version   "3.30"
+#property description "XAUUSD Smart Bot - automatic BUY/SELL on gold, risk-based sizing."
 
 #include <Trade\Trade.mqh>
 #include <Trade\PositionInfo.mqh>
 
-#define EA_VERSION   "v3.2"
+#define EA_VERSION   "v3.3"
 #define REAL_KEY     "I_ACCEPT_REAL_RISK"
 #define BARS_FILE    "XAUUSD_SmartBot_v22_bars.csv"
 #define TRADES_FILE  "XAUUSD_SmartBot_v22_trades.csv"
@@ -60,6 +60,8 @@ input double          InpMaxATRRatio     = 1.8;        // Skip if ATR > N x its 
 
 //--- Risk
 input group "Risk management"
+input bool            InpUseRiskPercent  = true;       // Size each trade from equity risk percentage
+input double          InpRiskPercent     = 0.5;        // Account equity risk per trade (%)
 input bool            InpUseSwingSL      = true;       // Stop loss behind the recent swing high/low
 input int             InpSwingBars       = 5;          // Swing look-back bars
 input double          InpSL_MinATR       = 0.8;        // Stop loss minimum = N x ATR
@@ -198,6 +200,67 @@ double NormLots(const double v)
    if(l < vmin) l = vmin;
    if(l > vmax) l = vmax;
    return NormalizeDouble(l, 2);
+}
+
+//+------------------------------------------------------------------+
+//| Calculate volume so the estimated loss at SL equals risk budget. |
+//| OrderCalcProfit uses the account currency and symbol contract.   |
+//| Commission and slippage are not included in this estimate.      |
+//+------------------------------------------------------------------+
+double RiskLots(const ENUM_ORDER_TYPE type, const double entry, const double stop)
+{
+   double oneLotPL = 0.0;
+   ResetLastError();
+   if(!OrderCalcProfit(type, g_sym, 1.0, entry, stop, oneLotPL))
+   {
+      PrintFormat("Risk sizing failed: OrderCalcProfit error %d", GetLastError());
+      return 0.0;
+   }
+   double lossPerLot = MathAbs(oneLotPL);
+   if(lossPerLot <= 0.0 || oneLotPL >= 0.0)
+   {
+      PrintFormat("Risk sizing blocked: invalid stop-loss estimate %.2f", oneLotPL);
+      return 0.0;
+   }
+
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   double budget = equity * InpRiskPercent / 100.0;
+   if(equity <= 0.0 || budget <= 0.0)
+      return 0.0;
+
+   double rawLots = budget / lossPerLot;
+   double step = SymbolInfoDouble(g_sym, SYMBOL_VOLUME_STEP);
+   double vmin = SymbolInfoDouble(g_sym, SYMBOL_VOLUME_MIN);
+   double vmax = SymbolInfoDouble(g_sym, SYMBOL_VOLUME_MAX);
+   if(step <= 0.0 || vmin <= 0.0 || vmax < vmin)
+   {
+      Print("Risk sizing blocked: broker volume limits are invalid");
+      return 0.0;
+   }
+
+   // Round DOWN to the broker's volume step. Never force the minimum lot,
+   // because that could exceed the configured percentage risk.
+   if(rawLots + 1e-12 < vmin)
+   {
+      PrintFormat("Risk sizing blocked: %.4f lots is below broker minimum %.4f (risk budget %.2f)",
+                  rawLots, vmin, budget);
+      return 0.0;
+   }
+   double lots = MathMin(MathFloor(rawLots / step + 1e-9) * step, vmax);
+   int volDigits = 0;
+   double stepCheck = step;
+   while(volDigits < 8 && MathAbs(stepCheck - MathRound(stepCheck)) > 1e-8)
+   {
+      stepCheck *= 10.0;
+      volDigits++;
+   }
+   lots = NormalizeDouble(lots, volDigits);
+   if(lots < vmin || lots <= 0.0)
+      return 0.0;
+
+   PrintFormat("RISK SIZE: equity %.2f risk %.2f%% budget %.2f loss/lot %.2f lots %.4f",
+               equity, InpRiskPercent, budget, lossPerLot, lots);
+   return lots;
 }
 
 //+------------------------------------------------------------------+
@@ -785,7 +848,6 @@ bool OpenTrade(const int dir, const double atr)
          return false;
       }
    }
-   double lots    = NormLots(InpLots);
    ENUM_ORDER_TYPE type = (dir > 0) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
 
    for(int attempt = 1; attempt <= 3; attempt++)
@@ -799,6 +861,12 @@ bool OpenTrade(const int dir, const double atr)
       double price = (dir > 0) ? tk.ask : tk.bid;
       double sl    = NormalizeDouble((dir > 0) ? price - slDist : price + slDist, digits);
       double tp    = NormalizeDouble((dir > 0) ? price + tpDist : price - tpDist, digits);
+      double lots  = InpUseRiskPercent ? RiskLots(type, price, sl) : NormLots(InpLots);
+      if(lots <= 0.0)
+      {
+         Print("Trade skipped: risk-based volume could not be calculated safely");
+         return false;
+      }
 
       double margin = 0.0;
       if(!OrderCalcMargin(type, g_sym, lots, price, margin))
@@ -1131,9 +1199,10 @@ int OnInit()
       Print("ERROR: gold symbol not found (tried '", InpSymbol, "', chart, XAUUSD*)");
       return INIT_FAILED;
    }
-   if(InpLots <= 0.0 || InpSL_ATR <= 0.0 || InpTP_ATR <= 0.0)
+   if(InpLots <= 0.0 || InpSL_ATR <= 0.0 || InpTP_ATR <= 0.0 ||
+      (InpUseRiskPercent && (InpRiskPercent <= 0.0 || InpRiskPercent > 5.0)))
    {
-      Print("ERROR: invalid inputs");
+      Print("ERROR: invalid inputs (risk percent must be > 0 and <= 5 when enabled)");
       return INIT_PARAMETERS_INCORRECT;
    }
 
@@ -1175,9 +1244,10 @@ int OnInit()
 
    long   mode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
    string mt   = (mode == ACCOUNT_TRADE_MODE_DEMO) ? "DEMO" : ((mode == ACCOUNT_TRADE_MODE_REAL) ? "REAL" : "CONTEST");
-   PrintFormat("XAUUSD SmartBot %s (build 3.11) started | account %I64d @ %s | %s | currency %s | symbol %s | lot %.2f | magic %I64u",
+   PrintFormat("XAUUSD SmartBot %s (build 3.30) started | account %I64d @ %s | %s | currency %s | symbol %s | sizing %s | magic %I64u",
                EA_VERSION, AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_SERVER), mt,
-               AccountInfoString(ACCOUNT_CURRENCY), g_sym, NormLots(InpLots), InpMagic);
+               AccountInfoString(ACCOUNT_CURRENCY), g_sym,
+               InpUseRiskPercent ? StringFormat("risk %.2f%% equity", InpRiskPercent) : StringFormat("fixed %.2f lots", NormLots(InpLots)), InpMagic);
    PrintFormat("GUARD: InpDemoOnly=%s, real confirm key %s | limits: soft -%.2f, hard -%.2f, %.1f%%, max trades %d, loss streak %d -> pause %d min",
                InpDemoOnly ? "true" : "false", (InpRealConfirm == REAL_KEY) ? "SET" : "not set",
                InpMaxDailyLossUSD, InpHardLossUSD, InpMaxDailyLossPct, InpMaxTradesPerDay, InpMaxConsecLosses, InpLossPauseMin);
