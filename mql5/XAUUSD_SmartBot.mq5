@@ -12,13 +12,13 @@
 //+------------------------------------------------------------------+
 #property copyright "AndamAziz"
 #property link      "https://github.com/AndamAziz/xauusd"
-#property version   "3.30"
+#property version   "3.40"
 #property description "XAUUSD Smart Bot - automatic BUY/SELL on gold, risk-based sizing."
 
 #include <Trade\Trade.mqh>
 #include <Trade\PositionInfo.mqh>
 
-#define EA_VERSION   "v3.3"
+#define EA_VERSION   "v3.4"
 #define REAL_KEY     "I_ACCEPT_REAL_RISK"
 #define BARS_FILE    "XAUUSD_SmartBot_v22_bars.csv"
 #define TRADES_FILE  "XAUUSD_SmartBot_v22_trades.csv"
@@ -61,7 +61,9 @@ input double          InpMaxATRRatio     = 1.8;        // Skip if ATR > N x its 
 //--- Risk
 input group "Risk management"
 input bool            InpUseRiskPercent  = true;       // Size each trade from equity risk percentage
-input double          InpRiskPercent     = 0.5;        // Account equity risk per trade (%)
+input double          InpRiskPercent     = 1.0;        // Account equity risk per trade (%) - demo: high risk accepted
+input double          InpSoftLossPct     = 5.0;        // Risk sizing ON: no new trades after this day loss (% of day-start balance)
+input double          InpHardLossPct     = 8.0;        // Risk sizing ON: close this bot's positions at this day loss (% of day-start balance)
 input bool            InpUseSwingSL      = true;       // Stop loss behind the recent swing high/low
 input int             InpSwingBars       = 5;          // Swing look-back bars
 input double          InpSL_MinATR       = 0.8;        // Stop loss minimum = N x ATR
@@ -75,8 +77,8 @@ input int             InpMinModifySec    = 10;         // Min seconds between tw
 input int             InpMaxSpreadPts    = 60;         // Max spread (points)
 input int             InpMaxTradesPerDay = 40;         // Max new trades per day
 input double          InpMaxDailyLossPct = 3.0;        // Stop trading for the day after this % loss
-input double          InpMaxDailyLossUSD = 25.0;       // SOFT limit: no new trades after this much loss (account currency, 0 = off)
-input double          InpHardLossUSD     = 35.0;       // HARD limit: close this bot's open positions at this much loss (0 = off)
+input double          InpMaxDailyLossUSD = 25.0;       // SOFT limit (fixed-lot mode only): no new trades after this much loss (0 = off)
+input double          InpHardLossUSD     = 35.0;       // HARD limit (fixed-lot mode only): close this bot's open positions at this much loss (0 = off)
 input int             InpMaxConsecLosses = 3;          // Pause after N losing trades in a row (0 = off)
 input int             InpLossPauseMin    = 15;         // Pause length in minutes
 input int             InpCooldownBars    = 1;          // Bars to wait after a trade closes
@@ -261,6 +263,24 @@ double RiskLots(const ENUM_ORDER_TYPE type, const double entry, const double sto
    PrintFormat("RISK SIZE: equity %.2f risk %.2f%% budget %.2f loss/lot %.2f lots %.4f",
                equity, InpRiskPercent, budget, lossPerLot, lots);
    return lots;
+}
+
+//+------------------------------------------------------------------+
+//| Daily loss limits. With risk-based sizing the money limits scale  |
+//| with the account (% of day-start balance); in fixed-lot mode the  |
+//| original USD limits are used.                                     |
+//+------------------------------------------------------------------+
+double DayStartBalance()
+{
+   return AccountInfoDouble(ACCOUNT_BALANCE) - g_closedPL;
+}
+double LossSoft()
+{
+   return InpUseRiskPercent ? DayStartBalance() * InpSoftLossPct / 100.0 : InpMaxDailyLossUSD;
+}
+double LossHard()
+{
+   return InpUseRiskPercent ? DayStartBalance() * InpHardLossPct / 100.0 : InpHardLossUSD;
 }
 
 //+------------------------------------------------------------------+
@@ -477,10 +497,11 @@ void RiskUpdate(const bool force)
    g_dayLoss   = g_closedPL + g_floating;
 
    // HARD limit: close this bot's own open positions
-   if(InpHardLossUSD > 0.0 && g_dayLoss <= -InpHardLossUSD && CountMine() > 0)
+   double hardLim = LossHard();
+   if(hardLim > 0.0 && g_dayLoss <= -hardLim && CountMine() > 0)
    {
       PrintFormat("HARD LOSS LIMIT: day loss %.2f <= -%.2f (closed %.2f, open %.2f). Closing the bot's positions.",
-                  g_dayLoss, InpHardLossUSD, g_closedPL, g_floating);
+                  g_dayLoss, hardLim, g_closedPL, g_floating);
       CloseAllMine("HARD LIMIT");
       g_hardDay = DayStart();
       g_nextRisk = 0;
@@ -1070,10 +1091,10 @@ void CheckEntry()
       double lossLim  = startBal * InpMaxDailyLossPct / 100.0;
       if(g_trades >= InpMaxTradesPerDay)
          block = StringFormat("max trades today (%d)", g_trades);
-      else if(g_dayLoss <= -lossLim)
+      else if(!InpUseRiskPercent && g_dayLoss <= -lossLim)
          block = StringFormat("daily loss limit (%% of balance) hit (%.2f)", g_dayLoss);
-      else if(InpMaxDailyLossUSD > 0.0 && g_dayLoss <= -InpMaxDailyLossUSD)
-         block = StringFormat("daily loss limit in money hit (%.2f)", g_dayLoss);
+      else if(LossSoft() > 0.0 && g_dayLoss <= -LossSoft())
+         block = StringFormat("daily loss limit in money hit (%.2f, limit %.2f)", g_dayLoss, LossSoft());
       else if(g_hardDay == DayStart())
          block = "hard loss limit was hit today";
       else if(InpMaxConsecLosses > 0 && g_consec >= InpMaxConsecLosses && g_lastClose > 0 &&
@@ -1103,7 +1124,7 @@ void CheckEntry()
    else
       Print("DIAG: ", g_d.fails);
    PrintFormat("RISK: trades today %d/%d | closed P/L %.2f | open P/L %.2f | day P/L %+.2f (stop new trades at -%.2f, close all at -%.2f) | losing streak %d | history %s | balance %.2f equity %.2f",
-               g_trades, InpMaxTradesPerDay, g_closedPL, g_floating, g_dayLoss, InpMaxDailyLossUSD, InpHardLossUSD,
+               g_trades, InpMaxTradesPerDay, g_closedPL, g_floating, g_dayLoss, LossSoft(), LossHard(),
                g_consec, g_histOK ? "OK" : "FAIL", AccountInfoDouble(ACCOUNT_BALANCE), AccountInfoDouble(ACCOUNT_EQUITY));
 
    string csv = TimeToString(iTime(g_sym, InpEntryTF, 1), TIME_DATE | TIME_MINUTES) + "," +
@@ -1244,13 +1265,13 @@ int OnInit()
 
    long   mode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
    string mt   = (mode == ACCOUNT_TRADE_MODE_DEMO) ? "DEMO" : ((mode == ACCOUNT_TRADE_MODE_REAL) ? "REAL" : "CONTEST");
-   PrintFormat("XAUUSD SmartBot %s (build 3.30) started | account %I64d @ %s | %s | currency %s | symbol %s | sizing %s | magic %I64u",
+   PrintFormat("XAUUSD SmartBot %s (build 3.40) started | account %I64d @ %s | %s | currency %s | symbol %s | sizing %s | magic %I64u",
                EA_VERSION, AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_SERVER), mt,
                AccountInfoString(ACCOUNT_CURRENCY), g_sym,
                InpUseRiskPercent ? StringFormat("risk %.2f%% equity", InpRiskPercent) : StringFormat("fixed %.2f lots", NormLots(InpLots)), InpMagic);
    PrintFormat("GUARD: InpDemoOnly=%s, real confirm key %s | limits: soft -%.2f, hard -%.2f, %.1f%%, max trades %d, loss streak %d -> pause %d min",
                InpDemoOnly ? "true" : "false", (InpRealConfirm == REAL_KEY) ? "SET" : "not set",
-               InpMaxDailyLossUSD, InpHardLossUSD, InpMaxDailyLossPct, InpMaxTradesPerDay, InpMaxConsecLosses, InpLossPauseMin);
+               LossSoft(), LossHard(), InpMaxDailyLossPct, InpMaxTradesPerDay, InpMaxConsecLosses, InpLossPauseMin);
    PrintFormat("INPUTS: TF %s/%s EMA %d/%d/%d fastTrend=%s momADX=%.0f RSI buy %.0f-%.0f sell %.0f-%.0f minADX=%.0f room=%.1f ext=%.1f volRatio=%.1f SL %.1f-%.1f TP %.1f RR %.1f BE %.1f trail %.1f spread<=%d hours %d-%d fridayClose=%s@%d cooldown %d bars",
                EnumToString(InpEntryTF), EnumToString(InpTrendTF), InpFastEMA, InpSlowEMA, InpTrendEMA,
                InpFastTrend ? "true" : "false", InpMomADX, InpRSIBuyMin, InpRSIBuyMax, InpRSISellMin, InpRSISellMax,
@@ -1267,7 +1288,7 @@ int OnInit()
                (int)SymbolInfoInteger(g_sym, SYMBOL_TRADE_STOPS_LEVEL), (int)SymbolInfoInteger(g_sym, SYMBOL_SPREAD));
    if(AccountInfoString(ACCOUNT_CURRENCY) != "USD")
       Print("NOTE: account currency is not USD. Money limits are in ", AccountInfoString(ACCOUNT_CURRENCY), " (no conversion).");
-   if(InpHardLossUSD > 0.0 && InpMaxDailyLossUSD > 0.0 && InpHardLossUSD <= InpMaxDailyLossUSD)
+   if(LossHard() > 0.0 && LossSoft() > 0.0 && LossHard() <= LossSoft())
       Print("WARNING: hard loss limit should be larger than the soft limit.");
 
    // positions found after a restart

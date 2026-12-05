@@ -77,3 +77,9 @@ Fix: `xauusd watchdog-install` (once) adds a systemd timer (every 2 min). If the
 Actions are logged in /opt/XAUUSD/logs/watchdog.log (`xauusd watchdog-log`). Market holidays may cause harmless restarts every 20 min.
 Watchdog update (2026-12-05): max 3 restarts per 2 hours, then it logs "GIVING UP" and waits for a human (avoids restart loops like 2026-12-04 14:19-16:39).
 Re-enable after a manual stop: `systemctl start xauusd-watchdog.timer`.
+
+## v3.4 (2026-12-05)
+Owner decision: keep risk-based sizing on the demo and accept high risk. Risk per trade 0.5% -> 1.0% of equity.
+The old fixed USD loss limits (25 / 35) do not fit risk sizing (one stop-out would trip them), so with InpUseRiskPercent=true the daily limits are now
+percent of day-start balance: soft 5% (no new trades) and hard 8% (close this bot's positions). Fixed-lot mode keeps the USD limits.
+Caution: lot size follows the whole account equity, so big manual trades on the same account change the bot's lot size.
