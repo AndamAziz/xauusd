@@ -75,3 +75,5 @@ The process stayed alive, systemd showed "active", but no ticks/bars arrived, so
 Fix: `xauusd watchdog-install` (once) adds a systemd timer (every 2 min). If the EA log has no new write for 12 min during market hours
 (Mon-Fri, not Fri after 20:45 UTC, not 20:45-22:30 UTC daily break), it restarts ONLY xauusd.service (max once per 20 min).
 Actions are logged in /opt/XAUUSD/logs/watchdog.log (`xauusd watchdog-log`). Market holidays may cause harmless restarts every 20 min.
+Watchdog update (2026-12-05): max 3 restarts per 2 hours, then it logs "GIVING UP" and waits for a human (avoids restart loops like 2026-12-04 14:19-16:39).
+Re-enable after a manual stop: `systemctl start xauusd-watchdog.timer`.

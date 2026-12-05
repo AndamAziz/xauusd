@@ -82,10 +82,19 @@ case "${1:-help}" in
     [ -n "$f" ] || exit 0
     age=$(( $(date +%s) - $(stat -c %Y "$f") ))
     [ "$age" -lt "$STALE" ] && exit 0
-    last=$(cat "$WSTATE" 2>/dev/null || echo 0)
-    if [ $(( $(date +%s) - last )) -lt "$COOLDOWN" ]; then exit 0; fi
-    wl "bot silent for ${age}s (log $(basename "$f")) -> restarting xauusd.service"
-    date +%s > "$WSTATE"
+    now=$(date +%s)
+    last=$(tail -n 1 "$WSTATE" 2>/dev/null); last=${last:-0}
+    [ $(( now - last )) -lt "$COOLDOWN" ] && exit 0
+    # remember restarts of the last 2 hours; after 3 of them stop restarting and wait for a human
+    recent=$(awk -v n="$now" 'n-$1<7200' "$WSTATE" 2>/dev/null)
+    cnt=$(printf '%s\n' "$recent" | grep -c .)
+    if [ "$cnt" -ge 3 ]; then
+      [ -f "$WSTATE.gaveup" ] || { wl "GIVING UP: 3 restarts in 2h did not fix it - needs a human (xauusd logs)"; touch "$WSTATE.gaveup"; }
+      exit 0
+    fi
+    rm -f "$WSTATE.gaveup"
+    wl "bot silent for ${age}s (log $(basename "$f")) -> restarting xauusd.service (restart $((cnt+1)) of 3 in 2h)"
+    printf '%s\n' "$recent" "$now" | grep . > "$WSTATE"
     systemctl restart xauusd
     wl "restart sent";;
   watchdog-install)
